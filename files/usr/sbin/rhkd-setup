@@ -11,6 +11,9 @@
 #   rhkd-setup fixcodecs  make them HomeKit-compatible: if neither audio output is Opus, audio -> opus; if neither
 #                         stream is H.264, sub -> h264.
 #                         Applied live and saved to raptor.conf; the RTSP server restarts so clients re-read SDP.
+#                         With the microphone off ([audio] enabled = false, rad not running) only raptor.conf's
+#                         codec is set, ready for when it is turned on; "codecs" reports "audio_enabled":false.
+#                         On failure the last line on stderr says what failed.
 #
 # Store layout (HomeKitADK POSIX key-value store, files named <domain>.<key> in hex):
 #   40.10 SRP salt (16) + verifier (384)   40.11 setup ID + NUL   -> setup code material, kept by unpair
@@ -19,6 +22,7 @@
 #   00.xx rhkd app state (database revision)
 
 DEFAULTS=/etc/default/rhkd
+RAPTOR_CONF=/etc/raptor.conf
 RHKD_STORE=/etc/homekit/store
 RHKD_NAME=
 # shellcheck disable=SC1090
@@ -48,6 +52,25 @@ status() {
 		"$(json_str "$(rhkd --version 2>/dev/null | head -n 1)")" "$(codecs)"
 }
 
+# Value of key $2 in section [$1] of raptor.conf (the file, so it works while the daemon is stopped); empty if unset.
+conf_get() {
+	awk -v s="$1" -v k="$2" '
+		/^[ \t]*\[/ { sec = $0; gsub(/[][ \t]/, "", sec); next }
+		sec == s {
+			l = $0; sub(/[;#].*/, "", l); n = index(l, "="); if (!n) next
+			key = substr(l, 1, n - 1); val = substr(l, n + 1)
+			gsub(/^[ \t]+|[ \t]+$/, "", key); gsub(/^[ \t]+|[ \t]+$/, "", val)
+			if (key == k) v = val
+		}
+		END { print v }' "$RAPTOR_CONF" 2>/dev/null
+}
+
+# Microphone on? rad exits at start when [audio] enabled is false (default true).
+audio_enabled() {
+	case "$(conf_get audio enabled)" in false | 0 | no | off) return 1 ;; esac
+	return 0
+}
+
 # Codec of video channel $1 (0 main, 1 sub) from rvd status: h264, h265, or empty.
 video_codec() {
 	c=$(raptorctl rvd status 2>/dev/null | grep -o "\"chn\":$1,[^}]*" | sed -n 's/.*"codec":\([0-9]*\).*/\1/p')
@@ -70,9 +93,17 @@ output_codec() { audio_outputs | sed -n "s/^$1://p" | head -n 1; }
 opus_ok() { [ "$(audio_codec)" = opus ] || audio_outputs | grep -q ':opus$'; }
 
 codecs() {
-	a=$(audio_codec)
-	a2=$(output_codec audio2)
-	a3=$(output_codec audio3)
+	aen=true
+	audio_enabled || aen=false
+	if [ "$aen" = true ]; then
+		a=$(audio_codec)
+		a2=$(output_codec audio2)
+		a3=$(output_codec audio3)
+	else # rad isn't running: the configured codecs
+		a=$(conf_get audio codec)
+		a2=$(conf_get audio2 codec)
+		a3=$(conf_get audio3 codec)
+	fi
 	m=$(video_codec 0)
 	s=$(video_codec 1)
 	vok=false
@@ -80,20 +111,35 @@ codecs() {
 	mot=false
 	raptorctl rvd ivs-status 2>/dev/null | grep -q '"active":true' && mot=true
 	aok=false
-	opus_ok && aok=true
-	printf '{"audio":%s,"audio2":%s,"audio3":%s,"main":%s,"sub":%s,"video_ok":%s,"audio_ok":%s,"motion":%s}' \
-		"$(json_str "$a")" "$(json_str "$a2")" "$(json_str "$a3")" "$(json_str "$m")" "$(json_str "$s")" "$vok" "$aok" "$mot"
+	[ "$aen" = true ] && opus_ok && aok=true
+	printf '{"audio":%s,"audio2":%s,"audio3":%s,"main":%s,"sub":%s,"video_ok":%s,"audio_ok":%s,"audio_enabled":%s,"motion":%s}' \
+		"$(json_str "$a")" "$(json_str "$a2")" "$(json_str "$a3")" "$(json_str "$m")" "$(json_str "$s")" "$vok" "$aok" \
+		"$aen" "$mot"
+}
+
+fail() {
+	echo "$1" >&2
+	return 1
 }
 
 fixcodecs() {
 	changed=
-	if ! opus_ok; then
-		raptorctl rad set-codec opus >/dev/null && raptorctl config set audio codec opus >/dev/null || return 1
+	if ! audio_enabled; then
+		# Turning the microphone on is the owner's choice; only make the codec ready for it.
+		if [ "$(conf_get audio codec)" != opus ] && [ "$(conf_get audio2 codec)" != opus ] &&
+			[ "$(conf_get audio3 codec)" != opus ]; then
+			raptorctl config set audio codec opus >/dev/null || fail "cannot set [audio] codec = opus in raptor.conf" || return 1
+			logger -t rhkd-setup "microphone is off; audio codec set to opus in raptor.conf for when it is turned on"
+		fi
+	elif ! opus_ok; then
+		raptorctl rad set-codec opus >/dev/null || fail "rad did not switch to Opus (raptorctl rad set-codec opus)" || return 1
+		raptorctl config set audio codec opus >/dev/null || fail "cannot set [audio] codec = opus in raptor.conf" || return 1
 		logger -t rhkd-setup "audio codec set to opus for HomeKit"
 		changed=1
 	fi
 	if [ "$(video_codec 0)" != h264 ] && [ "$(video_codec 1)" != h264 ]; then
-		raptorctl rvd set-codec 1 h264 >/dev/null && raptorctl config set stream1 codec h264 >/dev/null || return 1
+		raptorctl rvd set-codec 1 h264 >/dev/null || fail "rvd did not switch the sub stream to H.264" || return 1
+		raptorctl config set stream1 codec h264 >/dev/null || fail "cannot set [stream1] codec = h264 in raptor.conf" || return 1
 		# A full rvd restart, not "rvd stream-restart 1": after a live H.265 -> H.264 switch the restarted channel kept
 		# failing (publish_iov -28 on every keyframe, ">8 unique encoder buffers") until rvd was restarted.
 		raptorctl rvd restart >/dev/null
@@ -156,7 +202,7 @@ case "$1" in
 		status
 		;;
 	codecs) codecs; echo ;;
-	fixcodecs) fixcodecs || { echo "fixcodecs failed" >&2; exit 1; } ;;
+	fixcodecs) fixcodecs || exit 1 ;;
 	provision)
 		if [ -f "$RHKD_STORE/40.10" ] && [ -f "$SETUP_TXT" ]; then
 			echo "store already provisioned"

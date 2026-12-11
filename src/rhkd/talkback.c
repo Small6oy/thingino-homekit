@@ -4,7 +4,8 @@
 // rad plays whatever PCM arrives in the "speaker" ring (16-bit mono at its AO rate, 16 kHz by default), the same path
 // raptor's WebRTC daemon rwd uses for its backchannel: rad's AO thread opens the ring when it appears, plays each
 // slot, and drops the ring after 500 ms without data. So, like rwd: open the ring if it exists, otherwise create it,
-// write 20 ms chunks, and destroy it when the session ends.
+// write 20 ms chunks, and destroy it when talking stops (no packet for TB_IDLE_US) or the session ends. A ring left
+// in place while the live view goes on made rad reopen it every 500 ms (Small6oy/thingino-homekit#3).
 //
 // Opus is decoded straight to 16 kHz (libopus resamples internally). Packets arrive from the network thread of
 // the session's audio sender; nothing here blocks.
@@ -28,6 +29,7 @@ static const HAPLogObject logObject = { .subsystem = "rhkd", .category = "Talkba
 #define TB_MAX_SAMPLES 1920  // 120 ms at 16 kHz: the longest Opus packet
 #define TB_RING_SLOTS  16
 #define TB_RING_DATA   (64 * 1024)
+#define TB_IDLE_US     1000000 // no talk-back packet for this long: talking stopped, release the speaker
 
 static atomic_bool gMuted;
 static _Atomic uint8_t gVolume = 100;
@@ -52,7 +54,8 @@ struct talkback {
     uint32_t packets, lost, badPt, decodeErrors;
     uint64_t samples;
     bool logged;
-    bool talking; // counted in gAecTalkers
+    bool talking; // counted in gAecTalkers (until the session ends, so pauses don't toggle rad's AEC)
+    int64_t lastRxUs; // last decoded talk-back packet
     uint32_t busy; // packets dropped while another session held the speaker
 };
 
@@ -181,6 +184,24 @@ static bool Publish(talkback_t* t, const int16_t* pcm, int n) {
     return true;
 }
 
+// Gives up the speaker: ownership (another session may talk) and the ring. Publish takes both again on the next
+// packet. Safe to call twice.
+static void ReleaseSpeaker(talkback_t* t) {
+    talkback_t* self = t;
+    atomic_compare_exchange_strong(&gSpeakerOwner, &self, NULL);
+    if (t->ring) {
+        rss_ring_destroy(t->ring); // as rwd: unlinks the name, so rad waits for a new ring instead of reopening it
+        t->ring = NULL;
+    }
+}
+
+void talkback_idle(talkback_t* t) {
+    if (!t || !t->ring || MonoUs() - t->lastRxUs < TB_IDLE_US)
+        return;
+    HAPLogInfo(&logObject, "talkback: no packet for %d ms; speaker released", TB_IDLE_US / 1000);
+    ReleaseSpeaker(t);
+}
+
 void talkback_rtp(talkback_t* t, const uint8_t* rtp, size_t len) {
     if (!t || len < 12)
         return;
@@ -234,6 +255,7 @@ void talkback_rtp(talkback_t* t, const uint8_t* rtp, size_t len) {
         t->decodeErrors++;
         return;
     }
+    t->lastRxUs = MonoUs();
     if (!t->logged) {
         t->logged = true;
         HAPLogInfo(&logObject, "talkback: first packet from SSRC %08lx (pt %u, %d samples/packet) -> speaker",
@@ -270,10 +292,7 @@ void talkback_close(talkback_t* t) {
         AecUpdate();
         pthread_mutex_unlock(&gAecLock);
     }
-    talkback_t* self = t;
-    atomic_compare_exchange_strong(&gSpeakerOwner, &self, NULL);
-    if (t->ring)
-        rss_ring_destroy(t->ring); // as rwd: rad drops its mapping after 500 ms idle and waits for a new ring
+    ReleaseSpeaker(t);
     opus_decoder_destroy(t->dec);
     free(t);
 }

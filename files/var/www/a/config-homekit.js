@@ -45,7 +45,13 @@
     } else {
       el("hk-video").innerHTML = bad(streams + " — no H.264 stream, live view will not start");
     }
-    el("hk-audio").innerHTML = c.audio_ok
+    const micOff = c.audio_enabled === false;
+    const opusConfigured = [c.audio, c.audio2, c.audio3].includes("opus");
+    el("hk-audio").innerHTML = micOff
+      ? bad("Microphone is off — live view and recordings have no sound. Turn the microphone on " +
+            "(<code>[audio] enabled = true</code> in raptor.conf)" +
+            (opusConfigured ? "; Opus is already configured." : ", then check this page again."))
+      : c.audio_ok
       ? ok(c.audio === "opus" ? "Opus" : `Opus on the second audio output (main: ${name(c.audio)})`)
       : bad(`${name(c.audio)} — HomeKit audio is off (needs Opus)`);
     el("hk-motion").innerHTML = c.motion
@@ -54,11 +60,14 @@
             '<code>[motion] enabled = true</code> in raptor.conf (<code>raptorctl config set motion enabled true</code>, ' +
             'then <code>raptorctl rvd restart</code>).');
     const fixes = [];
-    if (!c.audio_ok) fixes.push("switch audio to <b>Opus</b> (RTSP clients get Opus too)");
+    if (micOff && !opusConfigured)
+      fixes.push("set the audio codec to <b>Opus</b> for when the microphone is turned on (it stays off)");
+    else if (!micOff && !c.audio_ok) fixes.push("switch audio to <b>Opus</b> (RTSP clients get Opus too)");
     if (!c.video_ok) fixes.push("switch the <b>sub</b> stream to <b>H.264</b> (main is left as it is)");
     el("hk-fix-box").classList.toggle("d-none", fixes.length === 0);
     el("hk-fix-text").innerHTML = fixes.length
-      ? "This will " + fixes.join(" and ") + ", save it to raptor.conf, and restart the RTSP server, so open RTSP viewers and recorders reconnect once."
+      ? "This will " + fixes.join(" and ") + ", save it to raptor.conf" +
+        (micOff && c.video_ok ? "." : ", and restart the RTSP server, so open RTSP viewers and recorders reconnect once.")
       : "";
   }
 

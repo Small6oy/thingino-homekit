@@ -12,6 +12,8 @@ typedef struct talkback talkback_t;
 talkback_t* talkback_open(uint8_t payloadType);
 // Feeds one decrypted RTP packet (header + payload).
 void talkback_rtp(talkback_t* t, const uint8_t* rtp, size_t len);
+// Call regularly (the audio loop does, at least every 100 ms): releases the speaker (ring + ownership) 1 s after talking stopped.
+void talkback_idle(talkback_t* t);
 void talkback_close(talkback_t* t); // logs what was played; NULL is fine
 
 // Speaker service state (Home's Mute and Volume), shared by all sessions.
