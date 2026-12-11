@@ -14,13 +14,13 @@
     el("hk-running").innerHTML = d.running
       ? `<span class="text-success">Running</span> <small class="text-body-secondary">(pid ${d.pid})</small>`
       : '<span class="text-danger">Not running</span>';
-    el("hk-name").textContent = d.name || "—";
+    el("hk-name").textContent = d.name || "-";
     // Each person in the Home gets their own pairing (a "controller" in HAP terms).
     const n = d.controllers || 0;
     el("hk-paired").innerHTML = d.paired
       ? `<span class="text-success">Yes</span>, ${n} ${n === 1 ? "person" : "people"} with access` +
         '<small class="d-block text-body-secondary">You and anyone you share your Home with</small>'
-      : '<span class="text-body-secondary">No — ready to add in the Home app</span>';
+      : '<span class="text-body-secondary">No, ready to add in the Home app</span>';
     el("hk-discoverable").innerHTML = yesNo(d.discoverable, "Yes (unpaired)", "No");
     // Diagnostics: rhkd version (= firmware revision in Home), configuration number (c#, rises when iOS must
     // re-read the camera's services) and setup ID.
@@ -28,7 +28,7 @@
     if (d.version) details.push("rhkd " + d.version);
     if (d.config_number != null) details.push("config #" + d.config_number);
     if (d.setup_id) details.push("setup ID " + d.setup_id);
-    el("hk-details").textContent = details.join(" · ");
+    el("hk-details").textContent = details.join(", ");
     el("hk-hint").classList.toggle("d-none", !!d.paired && !d.discoverable);
     if (!el("hk-shown").classList.contains("d-none")) renderCode();
     renderCodecs(d.codecs || {});
@@ -40,23 +40,23 @@
     const name = (v) => (v || "?").toUpperCase().replace("H26", "H.26");
     const streams = `main ${name(c.main)}, sub ${name(c.sub)}`;
     if (c.video_ok) {
-      const via = c.main === "h264" ? "" : " — live view uses the sub stream";
+      const via = c.main === "h264" ? "" : "; live view uses the sub stream";
       el("hk-video").innerHTML = ok(streams + via);
     } else {
-      el("hk-video").innerHTML = bad(streams + " — no H.264 stream, live view will not start");
+      el("hk-video").innerHTML = bad(streams + ": no H.264 stream, live view will not start");
     }
     const micOff = c.audio_enabled === false;
     const opusConfigured = [c.audio, c.audio2, c.audio3].includes("opus");
     el("hk-audio").innerHTML = micOff
-      ? bad("Microphone is off — live view and recordings have no sound. Turn the microphone on " +
+      ? bad("Microphone is off: live view and recordings have no sound. Turn the microphone on " +
             "(<code>[audio] enabled = true</code> in raptor.conf)" +
             (opusConfigured ? "; Opus is already configured." : ", then check this page again."))
       : c.audio_ok
       ? ok(c.audio === "opus" ? "Opus" : `Opus on the second audio output (main: ${name(c.audio)})`)
-      : bad(`${name(c.audio)} — HomeKit audio is off (needs Opus)`);
+      : bad(`${name(c.audio)}: HomeKit audio is off (needs Opus)`);
     el("hk-motion").innerHTML = c.motion
       ? ok("Motion detection on")
-      : bad('Motion detection is off — the sensor stays inactive in Home. Turn it on with ' +
+      : bad('Motion detection is off: the sensor stays inactive in Home. Turn it on with ' +
             '<code>[motion] enabled = true</code> in raptor.conf (<code>raptorctl config set motion enabled true</code>, ' +
             'then <code>raptorctl rvd restart</code>).');
     const fixes = [];

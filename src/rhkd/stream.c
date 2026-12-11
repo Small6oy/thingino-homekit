@@ -30,8 +30,11 @@ static const HAPLogObject logObject = { .subsystem = "rhkd", .category = "Stream
 #define CONNECT_PROBATION_MS 10000
 #define SR_INTERVAL_MS 1000
 // A sub or aux ring that delivers no frame at all in this time (seen on a T41NQ whose sub stream stalls with motion
-// on, gtxaspec/raptor#145) is given up for main, so the viewer gets a picture instead of a spinner.
+// on, gtxaspec/raptor#145) is given up for main, so the viewer gets a picture instead of a spinner. Main and sub
+// encode all the time, so silence there is a real stall. An on-demand ring (aux) only starts its encoder when its
+// first reader acquires it; if that reader is us, its first frame gets RING_COLD_START_MS instead.
 #define RING_IDLE_FALLBACK_MS 3000
+#define RING_COLD_START_MS 6000
 #define PKT_MAX 1600
 
 struct stream {
@@ -663,6 +666,14 @@ static void* audio_thread(void* arg) {
     return NULL;
 }
 
+// How long a ring may stay silent before this session gives it up for main. Call before rss_ring_acquire: with no
+// other reader yet, our acquire is what starts an on-demand (aux) encoder, which needs longer for its first frame.
+static uint32_t idle_limit_ms(const char* ringName, const rss_ring_header_t* hdr) {
+    if (strcmp(ringName, "main") != 0 && strcmp(ringName, "sub") != 0 && atomic_load(&hdr->reader_count) == 0)
+        return RING_COLD_START_MS;
+    return RING_IDLE_FALLBACK_MS;
+}
+
 static void* stream_thread(void* arg) {
     stream_t* s = arg;
     rss_ring_t* ring = rss_ring_open(s->p.ringName);
@@ -687,16 +698,18 @@ static void* stream_thread(void* arg) {
     frame = malloc(maxFrame);
     if (!frame)
         goto out;
+    const rss_ring_header_t* hdr = rss_ring_get_header(ring);
+    uint32_t idleLimit = idle_limit_ms(s->p.ringName, hdr);
     rss_ring_acquire(ring);
     rss_ring_request_idr(ring);
 
-    const rss_ring_header_t* hdr = rss_ring_get_header(ring);
     uint32_t ringInc = ring_incarnation(ring);
     uint64_t readSeq = atomic_load(&hdr->write_seq) + 1;
     bool gotKey = false;
-    bool ringLive = false;    // any frame read from this ring (incarnation) yet
-    bool idleChecked = false; // the no-frames fallback ran for this ring (incarnation)
+    bool ringLive = false;   // any frame read from this ring (incarnation) yet
+    bool idleLogged = false; // "main is not H.264 to take over" logged for this ring (incarnation)
     uint64_t start = now_ms(), lastRx = start, lastSr = 0, lastIdrReq = start, lastRrLog = 0, pausedSince = 0;
+    uint64_t idleSince = start; // the silence budget counts from here (moved on when main can't take over)
     bool gotRx = false; // anything from the controller yet (connected-socket probation)
     uint32_t frames = 0;
     HAPLogInfo(&logObject, "streaming %s (%ux%u requested) pt=%u mtu=%u", s->p.ringName, s->p.width, s->p.height,
@@ -794,18 +807,22 @@ static void* stream_thread(void* arg) {
         }
         // A sub/aux ring that stays silent: move this session to main if main is H.264. Bitrate control keeps
         // following the ring camera.c chose (its slot's pending.ringName), so main's bitrate is never touched.
+        // If main can't take over, keep checking (quietly) in case it becomes H.264 later.
         bool toMain = false;
-        if (!ringLive && !idleChecked && !atomic_load(&s->paused) && strcmp(s->p.ringName, "main") != 0 &&
-            now_ms() - start > RING_IDLE_FALLBACK_MS) {
-            idleChecked = true;
+        if (!ringLive && !atomic_load(&s->paused) && strcmp(s->p.ringName, "main") != 0 &&
+            now_ms() - idleSince > idleLimit) {
             if (stream_ring_codec("main") == 0) {
                 HAPLogError(&logObject, "ring %s sent no frames in %u ms; switching this session to main",
-                            s->p.ringName, RING_IDLE_FALLBACK_MS);
+                            s->p.ringName, (unsigned)(now_ms() - start));
                 s->p.ringName = "main";
                 toMain = true;
             } else {
-                HAPLogError(&logObject, "ring %s sent no frames in %u ms, and main is not H.264 to take over",
-                            s->p.ringName, RING_IDLE_FALLBACK_MS);
+                if (!idleLogged)
+                    HAPLogError(&logObject, "ring %s sent no frames in %u ms, and main is not H.264 to take over",
+                                s->p.ringName, (unsigned)(now_ms() - start));
+                idleLogged = true;
+                idleSince = now_ms();
+                idleLimit = RING_IDLE_FALLBACK_MS;
             }
         }
         // rvd recreates a ring when it restarts that stream (aux resize, stream-restart, an rvd restart): follow it
@@ -839,14 +856,15 @@ static void* stream_thread(void* arg) {
                 frame = nf;
                 maxFrame = m;
             }
+            hdr = rss_ring_get_header(ring);
+            idleLimit = idle_limit_ms(s->p.ringName, hdr);
             rss_ring_acquire(ring);
             rss_ring_request_idr(ring);
-            hdr = rss_ring_get_header(ring);
             ringInc = ring_incarnation(ring);
             readSeq = atomic_load(&hdr->write_seq) + 1;
             gotKey = false;
-            ringLive = idleChecked = false;
-            lastIdrReq = start = now_ms(); // the next "first keyframe" log counts from the reopen
+            ringLive = idleLogged = false;
+            lastIdrReq = start = idleSince = now_ms(); // the next "first keyframe" log counts from the reopen
             continue;
         }
         now = now_ms();
