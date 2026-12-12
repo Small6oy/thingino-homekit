@@ -51,9 +51,18 @@ typedef struct aacpipe aacpipe_t;
 static const HAPLogObject logObject = { .subsystem = "rhkd", .category = "Recorder" };
 
 // Memory caps. The v4 (T41) has ~60 MB for Linux; with 8/12 MB caps rhkd peaked at 21.6 MB RSS and a second
-// (test) instance got OOM-killed. A 4 s prebuffer of a 3 Mbit/s stream plus one GOP is ~2-2.5 MB.
-#define IDLE_MAX_BYTES   (4u * 1024 * 1024) // prebuffer cap
-#define STREAM_MAX_BYTES (6u * 1024 * 1024) // backlog cap while streaming (slow link): oldest GOPs are dropped
+// (test) instance got OOM-killed. A 4 s prebuffer of a 3 Mbit/s stream plus one GOP is ~2-2.5 MB. A 4K main
+// (issue #4: 3840x2160 on a 54 MB T41NQ) fills both caps all the time, so they can be lowered:
+// RHKD_PREBUFFER_MAX_KB and RHKD_BACKLOG_MAX_KB.
+#define IDLE_MAX_KB      4096 // prebuffer cap
+#define STREAM_MAX_KB    6144 // backlog cap while streaming (slow link): oldest GOPs are dropped
+#define MIN_CAP_KB       512
+// Backlog pacing: from the open, a recording is sent at most this many percent of the recorded stream's bit rate
+// (measured over the queue at the open; RHKD_BACKLOG_PACE_PCT, 0 = as fast as the controller acknowledges). The
+// queued prebuffer (4-6 s) is about one fragment, which would otherwise go out in 256 KB chunks back to back: at
+// 4K several MB through Wi-Fi in a second or two. At 200 a 6 s backlog has caught up 6 s after the open; live
+// fragments then come at the stream's own rate and are never held back.
+#define BACKLOG_PACE_PCT 200
 #define MAX_STREAM_MS    (10u * 60 * 1000)
 #define CHUNK_MAX        0x40000
 // HDS back-pressure: before each chunk, wait until at most this much is unacknowledged by the controller
@@ -76,6 +85,8 @@ static struct {
     bool running;
     atomic_bool stop;
     uint32_t prebufferMs, fragmentMs, iframeMs;
+    size_t idleMaxBytes, streamMaxBytes; // memory caps (RHKD_PREBUFFER_MAX_KB / RHKD_BACKLOG_MAX_KB)
+    unsigned pacePct;                    // RHKD_BACKLOG_PACE_PCT
     hds_conn_t* conn;
     int64_t streamId;
     bool streamNew;
@@ -263,7 +274,7 @@ static void TrimPrebuffer(void) {
         DropBefore(start);
     if (qHead && !qHead->key)
         DropBefore(NextKey(qHead));
-    while (qBytes > IDLE_MAX_BYTES && qHead)
+    while (qBytes > r.idleMaxBytes && qHead)
         DropBefore(NextKey(qHead->next));
     ADropBefore(qHead ? qHead->ts - 200000 : INT64_MAX);
 }
@@ -557,6 +568,10 @@ typedef struct {
     size_t maxUnacked; // 0: no back-pressure
     unsigned waitedMs; // time spent waiting for acknowledgements this stream
     bool gopWarned;    // logged that keyframes are further apart than Home asked
+    uint64_t openMs;   // backlog pacing: when the stream opened
+    uint64_t sentBytes;
+    uint32_t paceBps;  // bytes/s allowed since the open; 0 = no pacing
+    unsigned pacedMs;  // time spent waiting on pacing this stream
 } sender_t;
 
 static size_t MaxUnacked(void) {
@@ -573,6 +588,15 @@ static bool SendPacket(sender_t* s, const char* dataType, const uint8_t* data, s
     do {
         size_t n = len - off < CHUNK_MAX ? len - off : CHUNK_MAX;
         bool last = off + n >= len;
+        // Pacing: one chunk of head start, then wait until the rate allows this chunk.
+        while (s->paceBps && s->sentBytes > (NowMs() - s->openMs) * s->paceBps / 1000 + CHUNK_MAX) {
+            if (atomic_load(&r.stop)) {
+                s->failed = true;
+                return false;
+            }
+            usleep(20 * 1000);
+            s->pacedMs += 20;
+        }
         if (s->maxUnacked && hds_wait_unacked(s->conn, s->maxUnacked, HDS_UNACKED_WAIT_MS, &s->waitedMs)) {
             s->failed = true;
             return false;
@@ -610,6 +634,7 @@ static bool SendPacket(sender_t* s, const char* dataType, const uint8_t* data, s
             return false;
         }
         off += n;
+        s->sentBytes += n;
         chunkSeq++;
     } while (off < len);
     s->dataSeq++;
@@ -629,7 +654,7 @@ static bool EmitFragments(sender_t* s, uint32_t* fragSeq, int64_t* t0, uint32_t*
                           audio_out_t* ao) {
     for (;;) {
         pthread_mutex_lock(&qLock);
-        while (qBytes > STREAM_MAX_BYTES && qHead) { // link too slow: drop the oldest GOP
+        while (qBytes > r.streamMaxBytes && qHead) { // link too slow: drop the oldest GOP
             frame_t* k = NextKey(qHead->next);
             for (frame_t* f = qHead; f != k; f = f->next)
                 (*dropped)++;
@@ -768,6 +793,9 @@ static void* Sender(void* arg HAP_UNUSED) {
             s.failed = false;
             s.waitedMs = 0;
             s.gopWarned = false;
+            s.sentBytes = 0;
+            s.pacedMs = 0;
+            s.paceBps = 0;
             fragSeq = 1;
             frames = dropped = 0;
             t0 = -1;
@@ -775,13 +803,18 @@ static void* Sender(void* arg HAP_UNUSED) {
             pthread_mutex_lock(&qLock);
             qStreaming = true;
             unsigned queued = qHead ? (unsigned) ((qTail->ts - qHead->ts) / 1000) : 0;
+            size_t queuedBytes = qBytes;
             pthread_mutex_unlock(&qLock);
-            HAPLogInfo(&logObject, "recording stream %lld: %u ms queued", (long long) s.streamId, queued);
+            s.openMs = NowMs();
+            if (r.pacePct && queued >= 1000) // too little queued to measure: no pacing (it's small anyway)
+                s.paceBps = (uint32_t) ((uint64_t) queuedBytes * 1000 / queued * r.pacePct / 100);
+            HAPLogInfo(&logObject, "recording stream %lld: %u ms queued (%zu KB), paced at %u kbit/s", (long long) s.streamId,
+                       queued, queuedBytes / 1024, s.paceBps / 125);
         } else if (streaming && conn != s.conn) {
             HAPLogInfo(&logObject, "recording stream %lld ended: %u fragments, %u frames, %u dropped, %u AAC frames, %u s, "
-                       "%u ms waiting for acks",
+                       "%u ms waiting for acks, %u ms paced",
                        (long long) s.streamId, fragSeq - 1, frames, dropped, ao.frames,
-                       (unsigned) ((NowMs() - streamStart) / 1000), s.waitedMs);
+                       (unsigned) ((NowMs() - streamStart) / 1000), s.waitedMs, s.pacedMs);
             streaming = false;
             pthread_mutex_lock(&qLock);
             qStreaming = false;
@@ -852,7 +885,28 @@ static void* Sender(void* arg HAP_UNUSED) {
 // ---------------------------------------------------------------------------------------------------------------------
 // API
 
+static unsigned EnvUint(const char* name, unsigned def) {
+    const char* v = getenv(name);
+    if (!v || !*v)
+        return def;
+    char* e;
+    unsigned long n = strtoul(v, &e, 10);
+    return *e ? def : (unsigned) n;
+}
+
 void recorder_set_active(bool on, uint32_t prebufferMs, uint32_t fragmentMs, uint32_t iframeMs) {
+    if (!r.idleMaxBytes) {
+        unsigned idle = EnvUint("RHKD_PREBUFFER_MAX_KB", IDLE_MAX_KB);
+        unsigned stream = EnvUint("RHKD_BACKLOG_MAX_KB", STREAM_MAX_KB);
+        idle = idle < MIN_CAP_KB ? MIN_CAP_KB : idle;
+        stream = stream < idle ? idle : stream;
+        r.idleMaxBytes = (size_t) idle * 1024;
+        r.streamMaxBytes = (size_t) stream * 1024;
+        r.pacePct = EnvUint("RHKD_BACKLOG_PACE_PCT", BACKLOG_PACE_PCT);
+        if (r.pacePct && r.pacePct < 110)
+            r.pacePct = 110; // must outrun real time or the backlog never drains
+        HAPLogInfo(&logObject, "caps: prebuffer %u KB, backlog %u KB, backlog pace %u%%", idle, stream, r.pacePct);
+    }
     r.iframeMs = iframeMs;
     r.prebufferMs = prebufferMs ? prebufferMs : 4000;
     r.fragmentMs = fragmentMs ? fragmentMs : 4000;

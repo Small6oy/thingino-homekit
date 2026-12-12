@@ -125,6 +125,10 @@ helper and the web UI page. If there is no pairing store yet, it creates one. It
 | `RHKD_MIN_BITRATE_KBPS` | `300` | Lower limit on `sub` (shared with other readers, e.g. an NVR's detect stream) |
 | `RHKD_MIN_AUX_BITRATE_KBPS` | `100` | Lower limit on `aux` (only HomeKit reads it) |
 | `RHKD_HDS_MAX_UNACKED_KB` | `256` | Recording back-pressure: unacknowledged data allowed before the next chunk; `0` turns pacing off |
+| `RHKD_RECORD_RING` | `main` | Ring recorded for HKSV; `sub` gives small clips with far less memory and Wi-Fi load |
+| `RHKD_PREBUFFER_MAX_KB` | `4096` | Memory for the recording prebuffer; oldest GOPs are dropped above it |
+| `RHKD_BACKLOG_MAX_KB` | `6144` | Memory for the backlog while a recording is sent over a slow link |
+| `RHKD_BACKLOG_PACE_PCT` | `200` | From the open, a recording is sent at most this % of the stream's bit rate; `0` = as fast as the hub acknowledges |
 
 ## Pairing helper
 

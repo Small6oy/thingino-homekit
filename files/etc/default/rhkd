@@ -33,3 +33,16 @@ RHKD_AUDIO_CLOCK=
 RHKD_ADAPT_BITRATE=true
 RHKD_MIN_BITRATE_KBPS=300
 RHKD_MIN_AUX_BITRATE_KBPS=100
+
+# HomeKit Secure Video recording. Empty = the built-in default.
+# Ring recorded: main (default) or sub. sub gives small clips but far less memory and Wi-Fi load.
+RHKD_RECORD_RING=
+# Memory for the prebuffer (default 4096 KB) and for the backlog while a recording is sent (default 6144 KB).
+# The oldest GOPs are dropped above them. Lower them on a 4K main with little RAM.
+RHKD_PREBUFFER_MAX_KB=
+RHKD_BACKLOG_MAX_KB=
+# When a recording opens, its queued prebuffer is sent at most this % of real time (default 200; 0 = as fast as
+# the Home hub acknowledges).
+RHKD_BACKLOG_PACE_PCT=
+# At most this much sent but not yet acknowledged by the Home hub (default 256 KB; 0 = no limit).
+RHKD_HDS_MAX_UNACKED_KB=
