@@ -19,6 +19,7 @@
 #include "HAPPlatformTimer.h"
 #include "HAPUUID.h"
 #include "version.h"
+#include "doorbell.h"
 #include "motion.h"
 #include "opmode.h"
 #include "hds.h"
@@ -91,7 +92,7 @@ static struct {
 } cam;
 
 extern const HAPAccessory* AppGetAccessoryInfo(void);
-static const HAPService cameraService;
+static HAPService cameraService; // not primary on a doorbell (BuildServices)
 static const HAPService cameraService2;
 static const HAPTLV8Characteristic streamingStatusCharacteristic;
 static const HAPTLV8Characteristic streamingStatusCharacteristic2;
@@ -869,7 +870,7 @@ static const HAPUInt8Characteristic activeCharacteristic = {
     .callbacks = { .handleRead = HandleActiveRead, .handleWrite = HandleActiveWrite },
 };
 
-static const HAPService cameraService = {
+static HAPService cameraService = {
     .iid = kIID_Camera,
     .serviceType = &kHAPServiceType_CameraRTPStreamManagement,
     .debugDescription = kHAPServiceDebugDescription_CameraRTPStreamManagement,
@@ -1376,6 +1377,44 @@ static const HAPService motionService = {
                                                             NULL },
 };
 
+// Video doorbell (RHKD_DOORBELL=true): the Video Doorbells category and a Doorbell service, primary as HAP-NodeJS's
+// DoorbellController makes it. A press (doorbell.c) raises Programmable Switch Event with Single Press; reads of it
+// outside an event are answered with null by the ADK (HAP R14 9.75).
+#define kIID_Doorbell            ((uint64_t) 0x00C0)
+#define kIID_DoorbellSwitchEvent ((uint64_t) 0x00C1)
+static const HAPUUID kServiceType_Doorbell = HAPUUIDCreateAppleDefined(0x121);
+#define kAccessoryCategory_VideoDoorbells ((HAPAccessoryCategory) 18) // not in the open-source ADK's enum
+static bool gDoorbell;
+
+static HAPError HandleDoorbellSwitchEventRead(
+        HAPAccessoryServerRef* server HAP_UNUSED,
+        const HAPUInt8CharacteristicReadRequest* request HAP_UNUSED,
+        uint8_t* value,
+        void* _Nullable context HAP_UNUSED) {
+    *value = kHAPCharacteristicValue_ProgrammableSwitchEvent_SinglePress;
+    return kHAPError_None;
+}
+
+static const HAPUInt8Characteristic doorbellSwitchEventCharacteristic = {
+    .format = kHAPCharacteristicFormat_UInt8,
+    .iid = kIID_DoorbellSwitchEvent,
+    .characteristicType = &kHAPCharacteristicType_ProgrammableSwitchEvent,
+    .debugDescription = kHAPCharacteristicDebugDescription_ProgrammableSwitchEvent,
+    .properties = TLV8_PROPS(true, false, true),
+    .constraints = { .minimumValue = 0, .maximumValue = 2, .stepValue = 1 },
+    .callbacks = { .handleRead = HandleDoorbellSwitchEventRead },
+};
+
+static const HAPService doorbellService = {
+    .iid = kIID_Doorbell,
+    .serviceType = &kServiceType_Doorbell,
+    .debugDescription = "doorbell",
+    .name = NULL,
+    .properties = { .primaryService = true, .hidden = false, .ble = { .supportsConfiguration = false } },
+    .linkedServices = NULL,
+    .characteristics = (const HAPCharacteristic* const[]) { &doorbellSwitchEventCharacteristic, NULL },
+};
+
 // ---------------------------------------------------------------------------------------------------------------------
 // App glue (interface expected by ADK Applications/Main.c)
 
@@ -1418,7 +1457,7 @@ static void BuildClassSensors(void) {
     }
 }
 
-static const HAPService* gServices[12 + RHKD_MAX_CLASS_SENSORS + 1];
+static const HAPService* gServices[12 + 1 /* doorbell */ + RHKD_MAX_CLASS_SENSORS + 1];
 
 static HAPAccessory accessory = {
     .aid = 1,
@@ -1459,9 +1498,12 @@ static void BuildServices(void) {
                                                &speakerService,              &echoSwitchService,
                                                &motionService,               &operatingModeService,
                                                &dataStreamService,           &recordingService };
+    cameraService.properties.primaryService = !gDoorbell;
     size_t n = 0;
     for (size_t i = 0; i < HAPArrayCount(fixed); i++)
         gServices[n++] = fixed[i];
+    if (gDoorbell)
+        gServices[n++] = &doorbellService;
     for (int i = 0; i < gClasses.count; i++)
         gServices[n++] = &gClassService[i];
     gServices[n] = NULL;
@@ -1494,7 +1536,11 @@ void AppCreate(HAPAccessoryServerRef* server, HAPPlatformKeyValueStoreRef keyVal
     const char* serial = getenv("RHKD_SERIAL");
     if (serial && *serial)
         accessory.serialNumber = serial;
-    HAPLogInfo(&logObject, "rhkd %s, camera accessory \"%s\"", RHKD_VERSION, accessory.name);
+    const char* doorbell = getenv("RHKD_DOORBELL");
+    gDoorbell = doorbell && (strcmp(doorbell, "true") == 0 || strcmp(doorbell, "1") == 0 || strcmp(doorbell, "yes") == 0);
+    accessory.category = gDoorbell ? kAccessoryCategory_VideoDoorbells : kHAPAccessoryCategory_IPCameras;
+    HAPLogInfo(&logObject, "rhkd %s, %s accessory \"%s\"", RHKD_VERSION, gDoorbell ? "video doorbell" : "camera",
+               accessory.name);
 }
 
 void AppRelease(void) {
@@ -1506,6 +1552,8 @@ void AppRelease(void) {
 #define kDBRevision ((uint32_t) 12) // 9: second RTP stream service, Echo Cancellation switch; 10: its Configured Name;
                                      // 11: motion sensor Name + Configured Name; 12: class sensors
 // The class sensors come from raptor.conf, so their set is part of the revision: kDBRevision << 16 | fingerprint.
+// So is the doorbell service (RHKD_DOORBELL), as the top bit: a camera without it keeps the revision it had.
+#define kDBRevisionDoorbell ((uint32_t) 1 << 31)
 #define kAppKVSDomain ((HAPPlatformKeyValueStoreDomain) 0x00)
 #define kAppKVSKey_DBRevision ((HAPPlatformKeyValueStoreKey) 0x01)
 
@@ -1519,10 +1567,12 @@ static void BumpConfigurationNumberIfDBChanged(void) {
     if (HAPPlatformKeyValueStoreGet(cam.keyValueStore, kAppKVSDomain, kAppKVSKey_DBRevision, bytes, sizeof bytes, &n, &found))
         return;
     uint32_t revision = kDBRevision << 16 | classes_fingerprint(&gClasses);
+    if (gDoorbell)
+        revision |= kDBRevisionDoorbell;
     if (found && n == sizeof bytes && HAPReadLittleUInt32(bytes) == revision)
         return;
-    HAPLogInfo(&logObject, "Accessory database revision %lu.%04x is new: incrementing configuration number.",
-               (unsigned long) kDBRevision, (unsigned) (revision & 0xFFFF));
+    HAPLogInfo(&logObject, "Accessory database revision %lu.%04x%s is new: incrementing configuration number.",
+               (unsigned long) kDBRevision, (unsigned) (revision & 0xFFFF), gDoorbell ? " (doorbell)" : "");
     if (HAPAccessoryServerIncrementCN(cam.keyValueStore))
         return;
     HAPWriteLittleUInt32(bytes, revision);
@@ -1549,6 +1599,18 @@ static void ClassMotionChanged(int idx, bool motion HAP_UNUSED, bool available H
                                  AppGetAccessoryInfo());
     HAPAccessoryServerRaiseEvent(cam.server, (const HAPCharacteristic*) &gClassActive[idx], &gClassService[idx],
                                  AppGetAccessoryInfo());
+}
+
+// Runs on the HAP run loop (doorbell.c).
+static void DoorbellPressed(void) {
+    if (!gDoorbell) {
+        HAPLogInfo(&logObject, "Doorbell press ignored: RHKD_DOORBELL is off.");
+        return;
+    }
+    HAPLogInfo(&logObject, "Doorbell pressed.");
+    if (cam.server)
+        HAPAccessoryServerRaiseEvent(cam.server, (const HAPCharacteristic*) &doorbellSwitchEventCharacteristic,
+                                     &doorbellService, AppGetAccessoryInfo());
 }
 
 // Runs on the HAP run loop when the camera is turned on or off in Home.
@@ -1585,6 +1647,8 @@ void AppAccessoryServerStart(void) {
     HAPAccessoryServerStart(cam.server, &accessory);
     if (motion_start(MotionChanged, ClassMotionChanged, &gClasses, 500))
         HAPLogError(&logObject, "could not start motion polling");
+    if (doorbell_start(DoorbellPressed))
+        HAPLogError(&logObject, "could not start the doorbell input");
     HAPError err = HAPPlatformTimerRegister(&cam.watchdog, HAPPlatformClockGetCurrent() + 2000, Watchdog, NULL);
     HAPAssert(!err);
 }
@@ -1602,6 +1666,9 @@ void AppInitialize(
         HAPPlatform* platform HAP_UNUSED,
         HAPAccessoryServerCallbacks* callbacks) {
     callbacks->handleSessionInvalidate = HandleSessionInvalidate;
+    // Before any thread starts, so that all of them inherit the blocked doorbell signal.
+    if (doorbell_block_signal())
+        HAPLogError(&logObject, "could not block the doorbell signal");
 }
 
 void AppDeinitialize(void) {

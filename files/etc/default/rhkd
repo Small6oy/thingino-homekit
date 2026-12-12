@@ -7,6 +7,10 @@ RHKD_ENABLED=true
 # Renaming it here does not rename an already-paired camera in Home.
 RHKD_NAME=
 
+# Video doorbell: a Doorbell service in Home (rings on "rhkd-setup ring", which the camera's button runs).
+# Remove the camera from Home and add it again after changing this, so Home shows it as a doorbell.
+RHKD_DOORBELL=false
+
 # Pairing store (keys and controller pairings). Keep it on flash so pairing survives reboots.
 # The setup code and QR payload are in setup.txt next to it.
 RHKD_STORE=/etc/homekit/store
