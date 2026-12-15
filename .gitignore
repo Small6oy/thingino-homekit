@@ -11,6 +11,9 @@
 # Build output
 /build/out/
 /build/out-xburst2/
+/build/out-*/
 
 .DS_Store
 tools/udppace
+/tools/h2put-test/out/
+/tools/h2c-test/out/

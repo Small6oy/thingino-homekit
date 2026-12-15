@@ -17,6 +17,24 @@ fetch() { # name url commit
 	echo "$1 @ $(git -C "$1" rev-parse --short HEAD)"
 }
 
+fetch_tar() { # name url sha256   (release tarball, checked against its sha256)
+	if [ "$(cat "$1/.sha256" 2>/dev/null)" != "$3" ]; then
+		rm -rf "$1" "$1.tar.tmp"
+		curl -fsSL "$2" -o "$1.tar.tmp"
+		if command -v sha256sum >/dev/null; then sum=$(sha256sum "$1.tar.tmp"); else sum=$(shasum -a 256 "$1.tar.tmp"); fi
+		if [ "${sum%% *}" != "$3" ]; then
+			echo "$1: sha256 mismatch (${sum%% *})" >&2
+			rm -f "$1.tar.tmp"
+			exit 1
+		fi
+		mkdir "$1"
+		tar -xf "$1.tar.tmp" -C "$1" --strip-components=1
+		rm -f "$1.tar.tmp"
+		echo "$3" > "$1/.sha256"
+	fi
+	echo "$1 @ $(basename "$2")"
+}
+
 patch_dir() { # name
 	for p in ../patches/"$1"/*.patch; do
 		[ -f "$p" ] || continue

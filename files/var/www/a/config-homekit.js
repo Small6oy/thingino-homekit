@@ -31,15 +31,32 @@
     el("hk-details").textContent = details.join(", ");
     el("hk-hint").classList.toggle("d-none", !!d.paired && !d.discoverable);
     if (!el("hk-shown").classList.contains("d-none")) renderCode();
-    renderCodecs(d.codecs || {});
+    renderMode(d);
+    renderCodecs(d.codecs || {}, d.mode === "hksv3");
   }
 
-  function renderCodecs(c) {
+  function renderMode(d) {
+    const on = d.mode === "hksv3";
+    el("hk-hksv3").checked = on;
+    el("hk-hksv3-text").innerHTML = on
+      ? '<span class="text-success">On (experimental).</span> Home sees an HKSV3 camera: live view in H.265 tiers, ' +
+        "recordings sent to iCloud by the camera after a Home hub sets it up."
+      : "Off: classic HomeKit camera (H.264 live view, recordings through the Home hub). The default.";
+    el("hk-compat-sub").textContent = on
+      ? "HKSV3 needs every video stream in H.265 and Opus audio; the camera encodes, rhkd does not convert"
+      : "HomeKit needs an H.264 video stream and Opus audio; the camera encodes, rhkd does not convert";
+  }
+
+  function renderCodecs(c, hksv3) {
     const ok = (t) => `<span class="text-success"><i class="bi bi-check-circle"></i> ${t}</span>`;
     const bad = (t) => `<span class="text-warning"><i class="bi bi-exclamation-triangle"></i> ${t}</span>`;
     const name = (v) => (v || "?").toUpperCase().replace("H26", "H.26");
-    const streams = `main ${name(c.main)}, sub ${name(c.sub)}`;
-    if (c.video_ok) {
+    const streams = `main ${name(c.main)}, sub ${name(c.sub)}` + (c.aux ? `, aux ${name(c.aux)}` : "");
+    if (hksv3) {
+      el("hk-video").innerHTML = c.hksv3_video_ok
+        ? ok(streams)
+        : bad(streams + ": HKSV3 needs every stream in H.265. Turn HKSV3 off and on again to switch them.");
+    } else if (c.video_ok) {
       const via = c.main === "h264" ? "" : "; live view uses the sub stream";
       el("hk-video").innerHTML = ok(streams + via);
     } else {
@@ -63,7 +80,7 @@
     if (micOff && !opusConfigured)
       fixes.push("set the audio codec to <b>Opus</b> for when the microphone is turned on (it stays off)");
     else if (!micOff && !c.audio_ok) fixes.push("switch audio to <b>Opus</b> (RTSP clients get Opus too)");
-    if (!c.video_ok) fixes.push("switch the <b>sub</b> stream to <b>H.264</b> (main is left as it is)");
+    if (!hksv3 && !c.video_ok) fixes.push("switch the <b>sub</b> stream to <b>H.264</b> (main is left as it is)");
     el("hk-fix-box").classList.toggle("d-none", fixes.length === 0);
     el("hk-fix-text").innerHTML = fixes.length
       ? "This will " + fixes.join(" and ") + ", save it to raptor.conf" +
@@ -138,6 +155,22 @@
     if (!confirm("Change the camera's codecs for HomeKit?\n\nRTSP viewers and recorders reconnect once."))
       return;
     action("fixcodecs", "Changing codecs...", "Codecs updated for HomeKit.");
+  });
+  el("hk-hksv3").addEventListener("change", (ev) => {
+    const on = ev.target.checked;
+    const text = on
+      ? "Turn on HomeKit Secure Video 3 (experimental)?\n\nHKSV3 is not yet tested with a real Home hub and iCloud; " +
+        "classic HomeKit is the recommended mode.\n\nALL video streams (main, sub and aux) switch to H.265 and audio to Opus. " +
+        "Every RTSP viewer, recorder and the web preview get H.265 from now on, and must support it.\n\n" +
+        "The video service and HomeKit restart; the camera stays paired. Needs a Home hub on version 27 or later."
+      : "Turn off HomeKit Secure Video 3?\n\nALL video streams switch back to H.264 and the camera becomes a classic " +
+        "HomeKit camera again. The video service and HomeKit restart; the camera stays paired.";
+    if (!confirm(text)) {
+      ev.target.checked = !on;
+      return;
+    }
+    action(on ? "hksvthree" : "classic", on ? "Switching to HKSV3 (H.265)..." : "Switching back to H.264...",
+      on ? "HKSV3 on: all streams are H.265." : "HKSV3 off: all streams are H.264.");
   });
   el("hk-unpair").addEventListener("click", () => {
     if (!confirm("Unpair this camera from all Apple devices and home hubs?\n\nRemove it from the Home app as well, then add it again with the same setup code."))

@@ -1,4 +1,4 @@
-// RTP/SRTP H.264 (+ Opus audio) sender fed from raptor rings.
+// RTP/SRTP H.264 or H.265 (+ Opus audio) sender fed from raptor rings.
 // SPDX-License-Identifier: GPL-3.0-or-later (links raptor-ipc)
 #ifndef RHKD_STREAM_H
 #define RHKD_STREAM_H
@@ -17,6 +17,7 @@ typedef struct {
     uint32_t videoSSRC;               // our SSRC
     // From SelectedRTPStreamConfiguration
     uint8_t payloadType;
+    bool hevc;                        // H.265 (RFC 7798; HKSV3 mode): ring codec must be 1
     uint16_t width, height, fps;
     uint16_t maxBitrateKbps;
     uint16_t mtu;
@@ -32,6 +33,12 @@ typedef struct {
     uint8_t audioPacketMs;            // negotiated packet time (rtp time), ms
     uint32_t audioClockHz;            // RTP clock for audio timestamps (negotiated rate, or 48000)
     const char* audioRingName;        // "audio"
+
+    // HKSV3: the camera sends under its own keys (above) and the viewer under the keys it gave in Setup Endpoints;
+    // its RTCP and talk-back are checked and decrypted with these. Also honours RTCP PLI/FIR (keyframe requests).
+    bool rxKeys;
+    uint8_t videoRxKey[16], videoRxSalt[14];
+    uint8_t audioRxKey[16], audioRxSalt[14];
 } stream_params_t;
 
 typedef struct stream stream_t;
@@ -47,6 +54,7 @@ typedef struct {
     uint32_t streamId; // rvd channel for video rings
     uint32_t codec;
     uint32_t width, height;
+    uint32_t fps; // rounded frame rate, 0 if unknown
 } stream_ring_info_t;
 bool stream_ring_info(const char* ringName, stream_ring_info_t* info); // false if the ring is absent
 #endif

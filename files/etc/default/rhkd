@@ -18,6 +18,12 @@ RHKD_STORE=/etc/homekit/store
 # Log level: 0 none, 1 default, 2 info, 3 debug.
 RHKD_LOG_LEVEL=2
 
+# HomeKit mode: classic (the default: H.264 live view, HKSV through the Home hub) or hksv3 (EXPERIMENTAL: HomeKit
+# Secure Video 3, iOS/tvOS 27, not yet tested with a real Home hub and iCloud;
+# H.265 live view tiers, the camera uploads clips to iCloud itself). hksv3 needs EVERY video stream in H.265:
+# change it with "rhkd-setup setmode hksv3|classic" (or the web UI), which switches the streams too.
+RHKD_MODE=classic
+
 # Video source: auto (by the bitrate iOS asks for), main or sub.
 RHKD_VIDEO_RING=auto
 
@@ -50,3 +56,6 @@ RHKD_BACKLOG_MAX_KB=
 RHKD_BACKLOG_PACE_PCT=
 # At most this much sent but not yet acknowledged by the Home hub (default 256 KB; 0 = no limit).
 RHKD_HDS_MAX_UNACKED_KB=
+# HKSV3: memory kept of recent recording fragments for clip uploads (default 1024 KB, at least 256; never fewer
+# than the newest 2 fragments, and up to twice this or 3 fragments while a clip uploads).
+RHKD_INGEST_KEEP_KB=

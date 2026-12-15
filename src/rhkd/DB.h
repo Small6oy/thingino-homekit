@@ -25,7 +25,13 @@ extern "C" {
 /**
  * Total number of services and characteristics contained in the accessory.
  */
-#define kAttributeCount ((size_t) 107) // info 9 + protocol 3 + pairing 5 + camera 8 + camera2 8 + microphone 2 + speaker 3 + echo switch 4 + motion 5 + operating mode 7 + data stream 4 + recording 7 + doorbell 2 + class sensors 8 x 5 (at most)
+// The larger of the two databases (each service + its characteristics):
+// classic 107 = info 9 + protocol 3 + pairing 5 + camera 8 + camera2 8 + microphone 2 + speaker 3 + echo switch 4 +
+//   motion 5 + operating mode 7 + data stream 4 + recording 7 + doorbell 2 + class sensors 8 x 5 (at most);
+// HKSV3 (RHKD_MODE=hksv3) 111 = info 9 + protocol 3 + pairing 5 + capabilities 3 + global operating mode 5 +
+//   multi-tier 9 + microphone 2 + speaker 3 + echo switch 4 + motion 6 + data stream 4 + recording 3 + buffer 6 +
+//   camera key 3 + certificate 4 + doorbell 2 + class sensors 8 x 5.
+#define kAttributeCount ((size_t) 111)
 
 /**
  * HomeKit Accessory Information service.

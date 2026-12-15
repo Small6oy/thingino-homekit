@@ -22,8 +22,8 @@ case "${SOC:-xburst1}" in
 esac
 
 # 1. Our sources (replace the dirs, so deleted files don't linger).
-COPYFILE_DISABLE=1 tar -c src/rhkd src/pal-thingino patches deps.sh build/Makefile \
-| ssh "$HOST" "mkdir -p $RDIR && cd $RDIR && rm -rf src/rhkd src/pal-thingino patches && tar -x"
+COPYFILE_DISABLE=1 tar -c src/rhkd src/pal-thingino src/config patches deps.sh build/Makefile \
+| ssh "$HOST" "mkdir -p $RDIR && cd $RDIR && rm -rf src/rhkd src/pal-thingino src/config patches && tar -x"
 
 # 2. Third-party sources on the host, when deps.sh or the patches changed.
 STAMP=$(cat deps.sh patches/*/*.patch | shasum | cut -c1-16)

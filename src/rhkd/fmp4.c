@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Minimal fragmented MP4 writer (see fmp4.h). Box layouts follow ISO/IEC 14496-12 and 14496-15 (avcC).
+// Minimal fragmented MP4 writer (see fmp4.h). Box layouts follow ISO/IEC 14496-12 and 14496-15 (avcC, hvcC).
 #include "fmp4.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -243,8 +244,41 @@ static void audio_trak(fmp4_buf_t* o, const uint8_t* asc, size_t ascLen, uint32_
     end(o, trak);
 }
 
-bool fmp4_init_segment(fmp4_buf_t* o, uint16_t width, uint16_t height, const uint8_t* sps, size_t spsLen,
-                       const uint8_t* pps, size_t ppsLen, const uint8_t* asc, size_t ascLen, uint32_t audioRate) {
+typedef struct {
+    const uint8_t *vps, *sps, *pps;
+    size_t vpsLen, spsLen, ppsLen;
+    const fmp4_hevc_sps_t* info;
+} hevc_cfg_t;
+
+static void hvcC(fmp4_buf_t* o, const hevc_cfg_t* hv) {
+    // HEVCDecoderConfigurationRecord (ISO/IEC 14496-15, 8.3.3.1), as umfula's outputs/fmp4.rs writes it.
+    const fmp4_hevc_sps_t* i = hv->info;
+    size_t b = box(o, "hvcC");
+    u8(o, 1);
+    put(o, i->ptl, 12);
+    u16(o, 0xF000); // min_spatial_segmentation_idc 0
+    u8(o, 0xFC);    // parallelismType 0
+    u8(o, (uint8_t) (0xFC | (i->chromaFormat & 3)));
+    u8(o, (uint8_t) (0xF8 | ((i->lumaBits - 8) & 7)));
+    u8(o, (uint8_t) (0xF8 | ((i->chromaBits - 8) & 7)));
+    u16(o, 0); // avgFrameRate unknown
+    // constantFrameRate 0, numTemporalLayers, temporalIdNested, lengthSizeMinusOne 3
+    u8(o, (uint8_t) ((((i->subLayers + 1) & 7) << 3) | (i->temporalIdNesting ? 4 : 0) | 3));
+    u8(o, 3); // numOfArrays
+    const uint8_t* nal[3] = { hv->vps, hv->sps, hv->pps };
+    size_t len[3] = { hv->vpsLen, hv->spsLen, hv->ppsLen };
+    for (int k = 0; k < 3; k++) {
+        u8(o, (uint8_t) (0x80 | (32 + k))); // array_completeness 1, VPS/SPS/PPS
+        u16(o, 1);
+        u16(o, (uint16_t) len[k]);
+        put(o, nal[k], len[k]);
+    }
+    end(o, b);
+}
+
+static bool init_segment(fmp4_buf_t* o, uint16_t width, uint16_t height, const uint8_t* sps, size_t spsLen,
+                         const uint8_t* pps, size_t ppsLen, const hevc_cfg_t* hv, const uint8_t* asc, size_t ascLen,
+                         uint32_t audioRate) {
     bool audio = asc && ascLen && ascLen < 64 && audioRate;
     size_t b = box(o, "ftyp");
     put(o, "iso5", 4);
@@ -314,7 +348,7 @@ bool fmp4_init_segment(fmp4_buf_t* o, uint16_t width, uint16_t height, const uin
     size_t stbl = box(o, "stbl");
     size_t stsd = fullbox(o, "stsd", 0, 0);
     u32(o, 1);
-    size_t avc1 = box(o, "avc1");
+    size_t avc1 = box(o, hv ? "hvc1" : "avc1");
     zeros(o, 6);
     u16(o, 1); // data_reference_index
     zeros(o, 16);
@@ -327,19 +361,23 @@ bool fmp4_init_segment(fmp4_buf_t* o, uint16_t width, uint16_t height, const uin
     zeros(o, 32); // compressorname
     u16(o, 0x0018);
     u16(o, 0xFFFF);
-    size_t avcC = box(o, "avcC");
-    u8(o, 1);
-    u8(o, sps[1]); // profile
-    u8(o, sps[2]); // compatibility
-    u8(o, sps[3]); // level
-    u8(o, 0xFF);   // 4-byte NAL lengths
-    u8(o, 0xE1);   // 1 SPS
-    u16(o, (uint16_t) spsLen);
-    put(o, sps, spsLen);
-    u8(o, 1); // 1 PPS
-    u16(o, (uint16_t) ppsLen);
-    put(o, pps, ppsLen);
-    end(o, avcC);
+    if (hv) {
+        hvcC(o, hv);
+    } else {
+        size_t avcC = box(o, "avcC");
+        u8(o, 1);
+        u8(o, sps[1]); // profile
+        u8(o, sps[2]); // compatibility
+        u8(o, sps[3]); // level
+        u8(o, 0xFF);   // 4-byte NAL lengths
+        u8(o, 0xE1);   // 1 SPS
+        u16(o, (uint16_t) spsLen);
+        put(o, sps, spsLen);
+        u8(o, 1); // 1 PPS
+        u16(o, (uint16_t) ppsLen);
+        put(o, pps, ppsLen);
+        end(o, avcC);
+    }
     end(o, avc1);
     end(o, stsd);
     b = fullbox(o, "stts", 0, 0);
@@ -377,24 +415,195 @@ bool fmp4_init_segment(fmp4_buf_t* o, uint16_t width, uint16_t height, const uin
     return !o->failed;
 }
 
+bool fmp4_init_segment(fmp4_buf_t* o, uint16_t width, uint16_t height, const uint8_t* sps, size_t spsLen,
+                       const uint8_t* pps, size_t ppsLen, const uint8_t* asc, size_t ascLen, uint32_t audioRate) {
+    return init_segment(o, width, height, sps, spsLen, pps, ppsLen, NULL, asc, ascLen, audioRate);
+}
+
+bool fmp4_init_segment_hevc(fmp4_buf_t* o, uint16_t width, uint16_t height, const uint8_t* vps, size_t vpsLen,
+                            const uint8_t* sps, size_t spsLen, const uint8_t* pps, size_t ppsLen,
+                            const fmp4_hevc_sps_t* info, const uint8_t* asc, size_t ascLen, uint32_t audioRate) {
+    if (!vps || !sps || !pps || !info || vpsLen > 0xFFFF || spsLen > 0xFFFF || ppsLen > 0xFFFF)
+        return false;
+    hevc_cfg_t hv = { .vps = vps, .sps = sps, .pps = pps, .vpsLen = vpsLen, .spsLen = spsLen, .ppsLen = ppsLen,
+                      .info = info };
+    return init_segment(o, width, height, sps, spsLen, pps, ppsLen, &hv, asc, ascLen, audioRate);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// H.265 parameter sets
+
+bool fmp4_find_params_hevc(const uint8_t* au, size_t len, const uint8_t** vps, size_t* vpsLen, const uint8_t** sps,
+                           size_t* spsLen, const uint8_t** pps, size_t* ppsLen) {
+    nal_t n[32];
+    size_t c = split(au, len, n, 32);
+    *vps = *sps = *pps = NULL;
+    *vpsLen = *spsLen = *ppsLen = 0;
+    for (size_t i = 0; i < c; i++) {
+        if (n[i].n < 3)
+            continue;
+        uint8_t t = (n[i].p[0] >> 1) & 0x3F;
+        if (t == 32 && !*vps) {
+            *vps = n[i].p;
+            *vpsLen = n[i].n;
+        } else if (t == 33 && !*sps) {
+            *sps = n[i].p;
+            *spsLen = n[i].n;
+        } else if (t == 34 && !*pps) {
+            *pps = n[i].p;
+            *ppsLen = n[i].n;
+        }
+    }
+    return *vps && *sps && *pps;
+}
+
+// Bit reader over an RBSP (emulation prevention bytes removed).
+typedef struct {
+    const uint8_t* d;
+    size_t n, pos; // pos in bits
+    bool bad;
+} bits_t;
+
+static uint32_t rd(bits_t* b, unsigned k) {
+    uint32_t v = 0;
+    while (k--) {
+        if (b->pos >= b->n * 8) {
+            b->bad = true;
+            return 0;
+        }
+        v = (v << 1) | ((b->d[b->pos / 8] >> (7 - b->pos % 8)) & 1);
+        b->pos++;
+    }
+    return v;
+}
+
+static uint32_t ue(bits_t* b) {
+    unsigned zeros = 0;
+    while (!b->bad && rd(b, 1) == 0)
+        if (++zeros > 31) {
+            b->bad = true;
+            return 0;
+        }
+    return zeros ? ((1u << zeros) - 1) + rd(b, zeros) : 0;
+}
+
+bool fmp4_hevc_parse_sps(const uint8_t* nal, size_t len, fmp4_hevc_sps_t* out) {
+    if (len < 15 || ((nal[0] >> 1) & 0x3F) != 33)
+        return false;
+    uint8_t rbsp[256];
+    size_t n = 0, zeros = 0;
+    for (size_t i = 2; i < len && n < sizeof rbsp; i++) { // skip the 2-byte NAL header
+        if (zeros >= 2 && nal[i] == 3) {
+            zeros = 0;
+            continue;
+        }
+        zeros = nal[i] == 0 ? zeros + 1 : 0;
+        rbsp[n++] = nal[i];
+    }
+    if (n < 13)
+        return false;
+    memset(out, 0, sizeof *out);
+    memcpy(out->ptl, rbsp + 1, 12); // general profile_tier_level (after vps id, sub layers, nesting: 1 byte)
+    bits_t b = { rbsp, n, 0, false };
+    rd(&b, 4); // sps_video_parameter_set_id
+    uint32_t subLayers = rd(&b, 3);
+    out->subLayers = subLayers;
+    out->temporalIdNesting = rd(&b, 1) == 1;
+    rd(&b, 32); // general profile: space, tier, idc, compatibility flags...
+    rd(&b, 32);
+    rd(&b, 32); // ... constraint flags, general_level_idc
+    bool prof[8] = { 0 }, lvl[8] = { 0 };
+    for (uint32_t i = 0; i < subLayers; i++) {
+        prof[i] = rd(&b, 1);
+        lvl[i] = rd(&b, 1);
+    }
+    if (subLayers > 0)
+        for (uint32_t i = subLayers; i < 8; i++)
+            rd(&b, 2);
+    for (uint32_t i = 0; i < subLayers; i++) {
+        if (prof[i]) {
+            rd(&b, 32);
+            rd(&b, 32);
+            rd(&b, 24);
+        }
+        if (lvl[i])
+            rd(&b, 8);
+    }
+    ue(&b); // sps_seq_parameter_set_id
+    uint32_t chroma = ue(&b);
+    if (chroma == 3)
+        rd(&b, 1);
+    uint32_t w = ue(&b), h = ue(&b);
+    uint32_t cl = 0, cr = 0, ct = 0, cb = 0;
+    if (rd(&b, 1)) {
+        cl = ue(&b);
+        cr = ue(&b);
+        ct = ue(&b);
+        cb = ue(&b);
+    }
+    uint32_t subW = chroma == 1 || chroma == 2 ? 2 : 1, subH = chroma == 1 ? 2 : 1;
+    out->chromaFormat = chroma;
+    out->lumaBits = ue(&b) + 8;
+    out->chromaBits = ue(&b) + 8;
+    if (b.bad || chroma > 3 || (cl + cr) * subW >= w || (ct + cb) * subH >= h)
+        return false;
+    out->width = w - (cl + cr) * subW;
+    out->height = h - (ct + cb) * subH;
+    return true;
+}
+
+void fmp4_hvc1_codec(const uint8_t ptl[12], char* out, size_t cap) {
+    static const char* const space[] = { "", "A", "B", "C" };
+    uint32_t compat = (uint32_t) ptl[1] << 24 | (uint32_t) ptl[2] << 16 | (uint32_t) ptl[3] << 8 | ptl[4], rev = 0;
+    for (int i = 0; i < 32; i++)
+        if (compat & (1u << i))
+            rev |= 1u << (31 - i);
+    int n = snprintf(out, cap, "hvc1.%s%u.%X.%c%u", space[ptl[0] >> 6], ptl[0] & 0x1F, rev,
+                     (ptl[0] & 0x20) ? 'H' : 'L', ptl[11]);
+    int last = 10; // constraint bytes 5..10, trailing zero bytes left out
+    while (last >= 5 && ptl[last] == 0)
+        last--;
+    for (int i = 5; i <= last && n > 0 && (size_t) n < cap; i++)
+        n += snprintf(out + n, cap - (size_t) n, ".%X", ptl[i]);
+}
+
+void fmp4_prft(fmp4_buf_t* o, uint32_t track, uint64_t ntp, uint64_t mediaTime) {
+    size_t b = fullbox(o, "prft", 1, 0);
+    u32(o, track);
+    u64(o, ntp);
+    u64(o, mediaTime);
+    end(o, b);
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // Fragments
 
-// Size of a sample once converted to AVCC (4-byte lengths), without AUD NALs.
-static size_t avcc_size(const fmp4_sample_t* s) {
+// Whether a NAL unit goes into the sample: H.264 drops AUDs; H.265 (hvc1) also drops VPS/SPS/PPS, which live
+// in the hvcC box.
+static bool keep_nal(const nal_t* n, bool hevc) {
+    if (!n->n)
+        return false;
+    if (!hevc)
+        return (n->p[0] & 0x1F) != 9;
+    uint8_t t = (n->p[0] >> 1) & 0x3F;
+    return t < 32 || t > 35;
+}
+
+// Size of a sample once converted to AVCC/HVCC (4-byte lengths), without the NALs keep_nal drops.
+static size_t avcc_size(const fmp4_sample_t* s, bool hevc) {
     nal_t n[64];
     size_t c = split(s->data, s->len, n, 64), total = 0;
     for (size_t i = 0; i < c; i++)
-        if (n[i].n && (n[i].p[0] & 0x1F) != 9)
+        if (keep_nal(&n[i], hevc))
             total += 4 + n[i].n;
     return total;
 }
 
-static void put_avcc(fmp4_buf_t* o, const fmp4_sample_t* s) {
+static void put_avcc(fmp4_buf_t* o, const fmp4_sample_t* s, bool hevc) {
     nal_t n[64];
     size_t c = split(s->data, s->len, n, 64);
     for (size_t i = 0; i < c; i++)
-        if (n[i].n && (n[i].p[0] & 0x1F) != 9) {
+        if (keep_nal(&n[i], hevc)) {
             u32(o, (uint32_t) n[i].n);
             put(o, n[i].p, n[i].n);
         }
@@ -409,13 +618,13 @@ static void patch32(fmp4_buf_t* o, size_t at, uint32_t v) {
     o->b[at + 3] = (uint8_t) v;
 }
 
-bool fmp4_fragment(fmp4_buf_t* o, uint32_t seq, uint64_t baseTime, const fmp4_sample_t* samples, size_t count,
-                   const fmp4_audio_t* audio, size_t audioCount, uint64_t audioBase) {
+static bool fragment(fmp4_buf_t* o, uint32_t seq, uint64_t baseTime, const fmp4_sample_t* samples, size_t count,
+                     const fmp4_audio_t* audio, size_t audioCount, uint64_t audioBase, bool hevc) {
     size_t* sizes = malloc(count * sizeof *sizes);
     if (!sizes)
         return false;
     for (size_t i = 0; i < count; i++)
-        sizes[i] = avcc_size(&samples[i]);
+        sizes[i] = avcc_size(&samples[i], hevc);
 
     size_t moofAt = box(o, "moof");
     size_t b = fullbox(o, "mfhd", 0, 0);
@@ -477,8 +686,18 @@ bool fmp4_fragment(fmp4_buf_t* o, uint32_t seq, uint64_t baseTime, const fmp4_sa
     u32(o, (uint32_t) (8 + total + audioTotal));
     put(o, "mdat", 4);
     for (size_t i = 0; i < count; i++)
-        put_avcc(o, &samples[i]);
+        put_avcc(o, &samples[i], hevc);
     for (size_t i = 0; i < audioCount; i++)
         put(o, audio[i].data, audio[i].len);
     return !o->failed;
+}
+
+bool fmp4_fragment(fmp4_buf_t* o, uint32_t seq, uint64_t baseTime, const fmp4_sample_t* samples, size_t count,
+                   const fmp4_audio_t* audio, size_t audioCount, uint64_t audioBase) {
+    return fragment(o, seq, baseTime, samples, count, audio, audioCount, audioBase, false);
+}
+
+bool fmp4_fragment_hevc(fmp4_buf_t* o, uint32_t seq, uint64_t baseTime, const fmp4_sample_t* samples, size_t count,
+                        const fmp4_audio_t* audio, size_t audioCount, uint64_t audioBase) {
+    return fragment(o, seq, baseTime, samples, count, audio, audioCount, audioBase, true);
 }

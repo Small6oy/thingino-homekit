@@ -13,6 +13,9 @@ MBED := $(SRC)/mbedtls
 PALT := $(SRC)/pal-thingino
 OUT := out
 LOG_LEVEL ?= 3
+# rhkd's own mbedTLS configuration (src/config): only what HomeKit, HKSV3 and the upload use. Every object that
+# includes an mbedTLS header (mbedTLS, the ADK crypto PAL, rhkd) is built with it.
+MBED_CONFIG ?= -I$(SRC)/config -DMBEDTLS_CONFIG_FILE='"rhkd_mbedtls_config.h"'
 
 ARCHFLAGS ?= -march=mips32r2 -mhard-float -EL
 STATIC ?= -static
@@ -22,7 +25,7 @@ CFLAGS := $(ARCHFLAGS) $(EXTRA_CFLAGS) -Os -g0 -ffunction-sections -fdata-sectio
   -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -DIP=1 -DHAP_LOG_LEVEL=$(LOG_LEVEL) -DHAP_ENABLE_DEVELOPMENT_ONLY_CODE=1 \
   -I$(PALT) -I$(ADK)/PAL/POSIX -I$(ADK)/PAL -I$(ADK)/HAP \
   -I$(ADK)/External/HTTP -I$(ADK)/External/JSON -I$(ADK)/External/Base64 \
-  -I$(MBED)/include -MMD -MP
+  -I$(MBED)/include $(MBED_CONFIG) -MMD -MP
 LDSTRIP ?= -s
 EXTRA_LDFLAGS ?=
 LDFLAGS := $(ARCHFLAGS) $(EXTRA_LDFLAGS) $(STATIC) -Wl,--gc-sections $(LDSTRIP) -pthread -lm
@@ -81,10 +84,14 @@ HAP_BUILD ?= release
 $(shell [ "$$(cat $(OUT)/.hapver 2>/dev/null)" = "rhkd-$(RHKD_VER);$(HAP_BUILD)" ] || echo "rhkd-$(RHKD_VER);$(HAP_BUILD)" > $(OUT)/.hapver)
 
 obj = $(patsubst $(SRC)/%.c,$(OUT)/obj/%.o,$(1))
+# Objects depend on the mbedTLS configuration (a file rewritten only when MBED_CONFIG or the header changes), so an
+# incremental tree built with another configuration recompiles instead of mixing structure layouts.
+MBED_CFG_ID := $(subst ',,$(subst ",,$(MBED_CONFIG))) $(shell cat $(SRC)/config/*.h 2>/dev/null | cksum)
+$(shell [ "$$(cat $(OUT)/.mbedcfg 2>/dev/null)" = "$(MBED_CFG_ID)" ] || echo "$(MBED_CFG_ID)" > $(OUT)/.mbedcfg)
 
 all: $(OUT)/hap-setupgen $(OUT)/rhkd
 
-$(OUT)/obj/%.o: $(SRC)/%.c
+$(OUT)/obj/%.o: $(SRC)/%.c $(OUT)/.mbedcfg
 	@mkdir -p $(dir $@)
 	@echo CC $<
 	@$(CC) $(CFLAGS) -c $< -o $@

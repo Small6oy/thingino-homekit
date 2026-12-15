@@ -23,6 +23,7 @@
 #include "motion.h"
 #include "opmode.h"
 #include "hds.h"
+#include "hksv3.h"
 #include "recording.h"
 #include "rtpdump.h"
 #include "rss_ipc.h"
@@ -998,6 +999,8 @@ static HAPError HandleMuteWrite(
         micMuted = value;
         for (int i = 0; i < kRtpSlots; i++)
             stream_set_audio_muted(cam.slot[i].stream, value);
+        if (hksv3_mode())
+            hksv3_set_mic_muted(value);
         HAPAccessoryServerRaiseEvent(server, request->characteristic, request->service, request->accessory);
     }
     return kHAPError_None;
@@ -1287,7 +1290,7 @@ static HAPError HandleMotionDetectedRead(
         const HAPBoolCharacteristicReadRequest* request HAP_UNUSED,
         bool* value,
         void* _Nullable context HAP_UNUSED) {
-    *value = motion_detected();
+    *value = motion_detected() && (!hksv3_mode() || hksv3_motion_enabled()); // HKSV3: Motion Enabled off hides it
     return kHAPError_None;
 }
 
@@ -1380,8 +1383,12 @@ static const HAPService motionService = {
 // Video doorbell (RHKD_DOORBELL=true): the Video Doorbells category and a Doorbell service, primary as HAP-NodeJS's
 // DoorbellController makes it. A press (doorbell.c) raises Programmable Switch Event with Single Press; reads of it
 // outside an event are answered with null by the ADK (HAP R14 9.75).
-#define kIID_Doorbell            ((uint64_t) 0x00C0)
-#define kIID_DoorbellSwitchEvent ((uint64_t) 0x00C1)
+// HKSV3 mode has its Buffer Management service on 0xC0/0xC1 (hksv3.c), so there the doorbell moves to 0xE0/0xE1.
+// Classic keeps 0xC0/0xC1: paired 0.11 doorbells must not see their IIDs change.
+#define kIID_Doorbell                 ((uint64_t) 0x00C0)
+#define kIID_DoorbellSwitchEvent      ((uint64_t) 0x00C1)
+#define kIID_DoorbellHksv3            ((uint64_t) 0x00E0)
+#define kIID_DoorbellSwitchEventHksv3 ((uint64_t) 0x00E1)
 static const HAPUUID kServiceType_Doorbell = HAPUUIDCreateAppleDefined(0x121);
 #define kAccessoryCategory_VideoDoorbells ((HAPAccessoryCategory) 18) // not in the open-source ADK's enum
 static bool gDoorbell;
@@ -1413,6 +1420,42 @@ static const HAPService doorbellService = {
     .properties = { .primaryService = true, .hidden = false, .ble = { .supportsConfiguration = false } },
     .linkedServices = NULL,
     .characteristics = (const HAPCharacteristic* const[]) { &doorbellSwitchEventCharacteristic, NULL },
+};
+
+static const HAPUInt8Characteristic doorbellSwitchEventCharacteristicHksv3 = {
+    .format = kHAPCharacteristicFormat_UInt8,
+    .iid = kIID_DoorbellSwitchEventHksv3,
+    .characteristicType = &kHAPCharacteristicType_ProgrammableSwitchEvent,
+    .debugDescription = kHAPCharacteristicDebugDescription_ProgrammableSwitchEvent,
+    .properties = TLV8_PROPS(true, false, true),
+    .constraints = { .minimumValue = 0, .maximumValue = 2, .stepValue = 1 },
+    .callbacks = { .handleRead = HandleDoorbellSwitchEventRead },
+};
+
+static const HAPService doorbellServiceHksv3 = {
+    .iid = kIID_DoorbellHksv3,
+    .serviceType = &kServiceType_Doorbell,
+    .debugDescription = "doorbell",
+    .name = NULL,
+    .properties = { .primaryService = true, .hidden = false, .ble = { .supportsConfiguration = false } },
+    .linkedServices = NULL,
+    .characteristics = (const HAPCharacteristic* const[]) { &doorbellSwitchEventCharacteristicHksv3, NULL },
+};
+
+// HKSV3: the motion sensor also carries Motion Enabled.
+static const HAPService motionServiceHksv3 = {
+    .iid = kIID_Motion,
+    .serviceType = &kHAPServiceType_MotionSensor,
+    .debugDescription = kHAPServiceDebugDescription_MotionSensor,
+    .name = NULL,
+    .properties = { .primaryService = false, .hidden = false, .ble = { .supportsConfiguration = false } },
+    .linkedServices = NULL,
+    .characteristics = (const HAPCharacteristic* const[]) { &motionDetectedCharacteristic,
+                                                            &motionStatusActiveCharacteristic,
+                                                            &motionNameCharacteristic,
+                                                            &motionConfiguredNameCharacteristic,
+                                                            (const HAPCharacteristic*) &motionEnabledCharacteristic,
+                                                            NULL },
 };
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -1457,7 +1500,7 @@ static void BuildClassSensors(void) {
     }
 }
 
-static const HAPService* gServices[12 + 1 /* doorbell */ + RHKD_MAX_CLASS_SENSORS + 1];
+static const HAPService* gServices[15 + 1 /* doorbell */ + RHKD_MAX_CLASS_SENSORS + 1]; // the larger of the classic (12) and HKSV3 (15) sets
 
 static HAPAccessory accessory = {
     .aid = 1,
@@ -1476,12 +1519,16 @@ static void Watchdog(HAPPlatformTimerRef timer HAP_UNUSED, void* _Nullable conte
     for (int i = 0; i < kRtpSlots; i++)
         if (cam.slot[i].stream && stream_finished(cam.slot[i].stream))
             EndSession(&cam.slot[i], "stream thread ended");
+    if (hksv3_mode())
+        hksv3_tick();
     HAPError err = HAPPlatformTimerRegister(&cam.watchdog, HAPPlatformClockGetCurrent() + 2000, Watchdog, NULL);
     HAPAssert(!err);
 }
 
 static void HandleSessionInvalidate(HAPAccessoryServerRef* server HAP_UNUSED, HAPSessionRef* session, void* _Nullable ctx HAP_UNUSED) {
     hds_session_invalidated(session);
+    if (hksv3_mode())
+        hksv3_session_invalidated(session);
     for (int i = 0; i < kRtpSlots; i++) {
         rtp_slot_t* s = &cam.slot[i];
         if (s->stream && session == s->streamSession)
@@ -1499,14 +1546,86 @@ static void BuildServices(void) {
                                                &motionService,               &operatingModeService,
                                                &dataStreamService,           &recordingService };
     cameraService.properties.primaryService = !gDoorbell;
+    // HKSV3 (RHKD_MODE=hksv3): no legacy stream services; the multi-tier one (0x26) sits below them anyway.
+    static const HAPService* const fixedHksv3[] = { &accessoryInformationService, &hapProtocolInformationService,
+                                                    &pairingService,              &cameraCapabilitiesService,
+                                                    &globalOperatingModeService,  &multiTierStreamService,
+                                                    &microphoneService,           &speakerService,
+                                                    &echoSwitchService,           &motionServiceHksv3,
+                                                    &dataStreamService,           &recordingServiceHksv3,
+                                                    &bufferManagementService,     &cameraKeyService,
+                                                    &clientCertificateService };
     size_t n = 0;
-    for (size_t i = 0; i < HAPArrayCount(fixed); i++)
-        gServices[n++] = fixed[i];
+    if (hksv3_mode())
+        for (size_t i = 0; i < HAPArrayCount(fixedHksv3); i++)
+            gServices[n++] = fixedHksv3[i];
+    else
+        for (size_t i = 0; i < HAPArrayCount(fixed); i++)
+            gServices[n++] = fixed[i];
     if (gDoorbell)
-        gServices[n++] = &doorbellService;
+        gServices[n++] = hksv3_mode() ? &doorbellServiceHksv3 : &doorbellService;
     for (int i = 0; i < gClasses.count; i++)
         gServices[n++] = &gClassService[i];
     gServices[n] = NULL;
+}
+
+// Every HAP characteristic struct starts with its format and IID (HAPBaseCharacteristic in the ADK).
+typedef struct {
+    HAPCharacteristicFormat format;
+    uint64_t iid;
+} iid_head_t;
+
+// IIDs must be unique within the accessory, and there must be room for every attribute (kAttributeCount sizes
+// the ADK's per-attribute tables). Returns the number of problems, each logged.
+static int CheckDatabase(void) {
+    uint64_t seen[kAttributeCount + 64];
+    size_t n = 0;
+    int bad = 0;
+    for (size_t i = 0; gServices[i]; i++) {
+        const HAPService* svc = gServices[i];
+        size_t first = n;
+        if (n < HAPArrayCount(seen))
+            seen[n] = svc->iid;
+        n++;
+        for (size_t c = 0; svc->characteristics && svc->characteristics[c]; c++) {
+            if (n < HAPArrayCount(seen))
+                seen[n] = ((const iid_head_t*) svc->characteristics[c])->iid;
+            n++;
+        }
+        for (size_t k = first; k < n && k < HAPArrayCount(seen); k++)
+            for (size_t j = 0; j < k; j++)
+                if (seen[j] == seen[k]) {
+                    HAPLogError(&logObject, "Accessory database: IID 0x%llx used twice (service \"%s\")",
+                                (unsigned long long) seen[k], svc->debugDescription ? svc->debugDescription : "?");
+                    bad++;
+                }
+    }
+    if (n > kAttributeCount) {
+        HAPLogError(&logObject, "Accessory database: %zu attributes, kAttributeCount is %zu", n, (size_t) kAttributeCount);
+        bad++;
+    }
+    return bad;
+}
+
+// rhkd --check-db: builds the service list as RHKD_MODE and RHKD_DOORBELL say, with every class sensor slot in use,
+// and checks it (no accessory server, no camera). Exit 0 when the database is sound.
+int AppCheckDatabase(void) {
+    const char* doorbell = getenv("RHKD_DOORBELL");
+    gDoorbell = doorbell && (strcmp(doorbell, "true") == 0 || strcmp(doorbell, "1") == 0 || strcmp(doorbell, "yes") == 0);
+    gClasses.count = RHKD_MAX_CLASS_SENSORS;
+    for (int i = 0; i < gClasses.count; i++) {
+        gClasses.id[i] = (uint8_t) i;
+        snprintf(gClasses.name[i], sizeof gClasses.name[i], "class %d", i);
+    }
+    BuildClassSensors();
+    BuildServices();
+    size_t services = 0;
+    while (gServices[services])
+        services++;
+    int bad = CheckDatabase();
+    printf("%s mode, doorbell %s: %zu services, %s\n", hksv3_mode() ? "hksv3" : "classic", gDoorbell ? "on" : "off",
+           services, bad ? "FAILED" : "IIDs unique, fits kAttributeCount");
+    return bad ? 1 : 0;
 }
 
 void AppCreate(HAPAccessoryServerRef* server, HAPPlatformKeyValueStoreRef keyValueStore) {
@@ -1545,6 +1664,8 @@ void AppCreate(HAPAccessoryServerRef* server, HAPPlatformKeyValueStoreRef keyVal
 
 void AppRelease(void) {
     EndAllSessions("shutdown");
+    if (hksv3_mode())
+        hksv3_shutdown();
     talkback_shutdown();
 }
 
@@ -1554,6 +1675,9 @@ void AppRelease(void) {
 // The class sensors come from raptor.conf, so their set is part of the revision: kDBRevision << 16 | fingerprint.
 // So is the doorbell service (RHKD_DOORBELL), as the top bit: a camera without it keeps the revision it had.
 #define kDBRevisionDoorbell ((uint32_t) 1 << 31)
+// HKSV3 mode has a database of its own: kDBRevisionHksv3 << 16 | (class fingerprint ^ tier fingerprint), so a
+// switch between the modes (or new tiers) raises the configuration number and controllers read it again.
+#define kDBRevisionHksv3 ((uint32_t) 13)
 #define kAppKVSDomain ((HAPPlatformKeyValueStoreDomain) 0x00)
 #define kAppKVSKey_DBRevision ((HAPPlatformKeyValueStoreKey) 0x01)
 
@@ -1566,13 +1690,15 @@ static void BumpConfigurationNumberIfDBChanged(void) {
     bool found = false;
     if (HAPPlatformKeyValueStoreGet(cam.keyValueStore, kAppKVSDomain, kAppKVSKey_DBRevision, bytes, sizeof bytes, &n, &found))
         return;
-    uint32_t revision = kDBRevision << 16 | classes_fingerprint(&gClasses);
+    uint32_t revision = hksv3_mode() ? kDBRevisionHksv3 << 16 |
+                                               (uint16_t) (classes_fingerprint(&gClasses) ^ hksv3_db_fingerprint())
+                                     : kDBRevision << 16 | classes_fingerprint(&gClasses);
     if (gDoorbell)
         revision |= kDBRevisionDoorbell;
     if (found && n == sizeof bytes && HAPReadLittleUInt32(bytes) == revision)
         return;
     HAPLogInfo(&logObject, "Accessory database revision %lu.%04x%s is new: incrementing configuration number.",
-               (unsigned long) kDBRevision, (unsigned) (revision & 0xFFFF), gDoorbell ? " (doorbell)" : "");
+               (unsigned long) ((revision >> 16) & 0x7FFF), (unsigned) (revision & 0xFFFF), gDoorbell ? " (doorbell)" : "");
     if (HAPAccessoryServerIncrementCN(cam.keyValueStore))
         return;
     HAPWriteLittleUInt32(bytes, revision);
@@ -1608,7 +1734,12 @@ static void DoorbellPressed(void) {
         return;
     }
     HAPLogInfo(&logObject, "Doorbell pressed.");
-    if (cam.server)
+    if (!cam.server)
+        return;
+    if (hksv3_mode())
+        HAPAccessoryServerRaiseEvent(cam.server, (const HAPCharacteristic*) &doorbellSwitchEventCharacteristicHksv3,
+                                     &doorbellServiceHksv3, AppGetAccessoryInfo());
+    else
         HAPAccessoryServerRaiseEvent(cam.server, (const HAPCharacteristic*) &doorbellSwitchEventCharacteristic,
                                      &doorbellService, AppGetAccessoryInfo());
 }
@@ -1619,6 +1750,8 @@ static void OperatingModeChanged(bool homeKitActive) {
         EndAllSessions("camera turned off in Home");
         recording_camera_disabled();
     }
+    if (hksv3_mode())
+        hksv3_camera_active_changed(homeKitActive);
     // StatusActive mirrors HomeKitCameraActive; StreamingStatus/SetupEndpoints reads change with it.
     MotionChanged(motion_detected(), motion_available());
     for (int i = 0; i < gClasses.count; i++)
@@ -1630,6 +1763,12 @@ void AppAccessoryServerStart(void) {
     classes_load(&gClasses, conf && *conf ? conf : "/etc/raptor.conf");
     BuildClassSensors();
     BuildServices();
+    if (CheckDatabase())
+        HAPFatalError(); // a duplicate IID breaks the accessory for every controller
+    if (hksv3_mode()) {
+        hksv3_init(cam.server, cam.keyValueStore); // tiers (for the DB revision), provisioning, clip uploader
+        recording_set_hksv3(true);
+    }
     if (gClasses.count) {
         char list[RHKD_MAX_CLASS_SENSORS * 34] = "";
         for (int i = 0; i < gClasses.count; i++)

@@ -82,8 +82,32 @@
 
       <div class="card mb-3">
         <div class="card-header">
+          <h2 class="card-title">HomeKit Secure Video 3 <span class="badge text-bg-warning align-middle">Experimental</span></h2>
+          <small>iOS/tvOS 27: H.265 live view and recordings that the camera uploads to iCloud itself</small>
+        </div>
+        <div class="card-body">
+          <div class="form-check form-switch mb-2">
+            <input class="form-check-input" type="checkbox" role="switch" id="hk-hksv3">
+            <label class="form-check-label" for="hk-hksv3">Use HKSV3 (experimental)</label>
+          </div>
+          <p class="text-body-secondary mb-1" id="hk-hksv3-text"></p>
+          <p class="text-body-secondary mb-2">
+            <b>Experimental.</b> HKSV3 has been tested with a test controller, not yet with a real Home hub and
+            iCloud. Classic HomeKit (this switch off) is the default and the recommended mode.
+          </p>
+          <p class="text-warning mb-0">
+            <i class="bi bi-exclamation-triangle"></i> HKSV3 needs H.265. Turning it on switches <b>all</b> video
+            streams (main, sub and aux) to <b>H.265</b> and audio to Opus, for every viewer of this camera
+            (RTSP, recorders, the web preview). Turning it off switches them back to H.264.
+            Needs a Home hub on tvOS/HomePod 27 or later.
+          </p>
+        </div>
+      </div>
+
+      <div class="card mb-3">
+        <div class="card-header">
           <h2 class="card-title">Compatibility</h2>
-          <small>HomeKit needs an H.264 video stream and Opus audio; the camera encodes, rhkd does not convert</small>
+          <small id="hk-compat-sub">HomeKit needs an H.264 video stream and Opus audio; the camera encodes, rhkd does not convert</small>
         </div>
         <div class="card-body">
           <dl class="row hk-status mb-2">

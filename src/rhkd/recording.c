@@ -18,11 +18,14 @@
 #include "recording.h"
 
 #include <pthread.h>
+#include <stdatomic.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "HAPUUID.h"
 #include "opmode.h"
 #include "recorder.h"
+#include "snapshot.h"
 #include "tlvb.h"
 
 static const HAPLogObject logObject = { .subsystem = "rhkd", .category = "Recording" };
@@ -69,6 +72,7 @@ static struct {
     uint8_t selected[256];
     size_t selectedLen;
     uint32_t prebufferMs, fragmentMs, iframeMs, audioKbps; // from the selected configuration
+    bool hksv3;
 } rec = { .lock = PTHREAD_MUTEX_INITIALIZER };
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -176,6 +180,92 @@ static void SendOpenError(hds_conn_t* c, int64_t id, int reason) {
     (void) hds_send_response(c, "dataSend", "open", id, kHDSStatus_ProtocolSpecificError, b, w.len);
 }
 
+// HKSV3: snapshots come over the data stream. The answer, then one dataSend/data event with the whole JPEG, ending
+// the stream (as umfula hds.rs send_snapshot). One at a time, on a thread of its own (a JPEG can take 2.5 s).
+typedef struct {
+    hds_conn_t* conn;
+    int64_t id, streamId;
+} snap_req_t;
+static atomic_bool snapBusy;
+
+static void* SnapshotThread(void* arg) {
+    snap_req_t q = *(snap_req_t*) arg;
+    free(arg);
+    const size_t cap = 512 * 1024;
+    uint8_t* jpeg = malloc(cap);
+    const char* ring = getenv("RHKD_SNAPSHOT_RING");
+    size_t n = jpeg ? snapshot_take(ring && *ring ? ring : "jpeg1", jpeg, cap, 2500) : 0;
+    uint8_t* b = n ? malloc(n + 256) : NULL;
+    if (!b) {
+        HAPLogInfo(&logObject, "HDS snapshot failed.");
+        SendOpenError(q.conn, q.id, kReason_UnexpectedFailure);
+    } else {
+        uint8_t ok[16];
+        op_writer_t w;
+        op_w_init(&w, ok, sizeof ok);
+        op_w_dict(&w, 1);
+        op_w_str(&w, "status");
+        op_w_int(&w, kHDSStatus_Success);
+        (void) hds_send_response(q.conn, "dataSend", "open", q.id, kHDSStatus_Success, ok, w.len);
+        op_w_init(&w, b, n + 256);
+        op_w_dict(&w, 3);
+        op_w_str(&w, "streamId");
+        op_w_int(&w, q.streamId);
+        op_w_str(&w, "packets");
+        op_w_array(&w, 1);
+        op_w_dict(&w, 2);
+        op_w_str(&w, "data");
+        op_w_data(&w, jpeg, n);
+        op_w_str(&w, "metadata");
+        op_w_dict(&w, 4);
+        op_w_str(&w, "dataSequenceNumber");
+        op_w_int(&w, 1);
+        op_w_str(&w, "dataChunkSequenceNumber");
+        op_w_int(&w, 1);
+        op_w_str(&w, "isLastDataChunk");
+        op_w_bool(&w, true);
+        op_w_str(&w, "dataTotalSize");
+        op_w_int(&w, (int64_t) n);
+        op_w_str(&w, "endOfStream");
+        op_w_bool(&w, true);
+        int err = w.overflow ? -1 : hds_send_event(q.conn, "dataSend", "data", w.b, w.len);
+        HAPLogInfo(&logObject, "HDS snapshot: %zu bytes%s.", n, err ? " - send failed" : " sent");
+    }
+    free(b);
+    free(jpeg);
+    atomic_store(&snapBusy, false);
+    return NULL;
+}
+
+static void HandleSnapshot(hds_conn_t* c, int64_t id, int64_t streamId) {
+    if (!opmode_homekit_active()) {
+        SendOpenError(c, id, kReason_NotAllowed);
+        return;
+    }
+    if (atomic_exchange(&snapBusy, true)) {
+        SendOpenError(c, id, kReason_Busy);
+        return;
+    }
+    snap_req_t* q = malloc(sizeof *q);
+    pthread_t t;
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_attr_setstacksize(&attr, 128 * 1024);
+    if (q) {
+        *q = (snap_req_t) { .conn = c, .id = id, .streamId = streamId < 0 ? 1 : streamId };
+        if (pthread_create(&t, &attr, SnapshotThread, q)) {
+            free(q);
+            q = NULL;
+        }
+    }
+    pthread_attr_destroy(&attr);
+    if (!q) {
+        atomic_store(&snapBusy, false);
+        SendOpenError(c, id, kReason_UnexpectedFailure);
+    }
+}
+
 static void HandleOpen(hds_conn_t* c, int64_t id, const op_val_t* msg) {
     char target[32] = "", type[48] = "", reason[32] = "";
     op_str(op_get(msg, "target"), target, sizeof target);
@@ -186,6 +276,10 @@ static void HandleOpen(hds_conn_t* c, int64_t id, const op_val_t* msg) {
     HAPLogInfo(&logObject, "dataSend/open: target %s, type %s, streamId %lld, reason %s.", target, type,
                (long long) streamId, reason);
 
+    if (rec.hksv3 && !strcmp(type, "ipcamera.snapshot")) {
+        HandleSnapshot(c, id, streamId);
+        return;
+    }
     if (strcmp(target, "controller") || strcmp(type, "ipcamera.recording")) {
         SendOpenError(c, id, kReason_UnexpectedFailure);
         return;
@@ -194,7 +288,7 @@ static void HandleOpen(hds_conn_t* c, int64_t id, const op_val_t* msg) {
     int refuse = !rec.active                ? kReason_NotAllowed
                  : !opmode_homekit_active() ? kReason_NotAllowed
                  : recorder_busy()          ? kReason_Busy
-                 : !rec.selectedLen         ? kReason_InvalidConfiguration
+                 : !rec.selectedLen && !rec.hksv3 ? kReason_InvalidConfiguration
                                             : -1;
     pthread_mutex_unlock(&rec.lock);
     if (refuse >= 0) {
@@ -232,6 +326,9 @@ bool recording_hds_message(hds_conn_t* c, const char* protocol, const char* topi
         HAPLogInfo(&logObject, "dataSend/%s: streamId %lld, reason %lld.", topic,
                    sid && sid->type == OP_INT ? (long long) sid->i : -1LL,
                    reason && reason->type == OP_INT ? (long long) reason->i : -1LL);
+        // HKSV3: a snapshot stream's close/ack must not end a recording on the same connection.
+        if (rec.hksv3 && sid && sid->type == OP_INT && recorder_stream_id() >= 0 && sid->i != recorder_stream_id())
+            return true;
         recorder_stop(c, false, 0);
         return true;
     }
@@ -369,10 +466,26 @@ static HAPError HandleAudioActiveWrite(
     return kHAPError_None;
 }
 
+void recording_set_hksv3(bool on) {
+    rec.hksv3 = on;
+    recorder_set_hksv3(on);
+}
+
 void recording_init(HAPAccessoryServerRef* server, HAPPlatformKeyValueStoreRef kvs) {
     rec.server = server;
     rec.kvs = kvs;
     Load();
+    if (rec.hksv3) { // hubs never select a configuration: the camera's own (4 s prebuffer and fragments, AAC 24 kbit/s)
+        HAPLogInfo(&logObject, "HKSV3: recording %s, audio %s.", rec.active ? "active" : "inactive",
+                   rec.audioActive ? "on" : "off");
+        rec.prebufferMs = rec.fragmentMs = 4000;
+        rec.iframeMs = 0;
+        rec.audioKbps = 24;
+        recorder_set_audio(rec.audioActive, rec.audioKbps * 1000);
+        if (rec.active)
+            recorder_set_active(true, rec.prebufferMs, rec.fragmentMs, rec.iframeMs);
+        return;
+    }
     HAPLogInfo(&logObject, "Recording %s, audio %s, %s.", rec.active ? "active" : "inactive",
                rec.audioActive ? "on" : "off", rec.selectedLen ? "configuration selected" : "no configuration selected");
     if (rec.selectedLen)
@@ -470,4 +583,14 @@ const HAPService recordingService = {
                                                             &selectedCharacteristic,
                                                             &audioActiveCharacteristic,
                                                             NULL },
+};
+
+const HAPService recordingServiceHksv3 = {
+    .iid = kIID_Recording,
+    .serviceType = &kServiceType_CameraRecordingManagement,
+    .debugDescription = "camera-recording-management",
+    .name = NULL,
+    .properties = { .primaryService = false, .hidden = false, .ble = { .supportsConfiguration = false } },
+    .linkedServices = kLinked,
+    .characteristics = (const HAPCharacteristic* const[]) { &activeCharacteristic, &audioActiveCharacteristic, NULL },
 };

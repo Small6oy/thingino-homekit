@@ -322,3 +322,62 @@ const HAPService operatingModeService = {
                                                             &nightVisionCharacteristic,
                                                             NULL },
 };
+
+// ---------------------------------------------------------------------------------------------------------------------
+// HKSV3 (RHKD_MODE=hksv3): Global Operating Mode (0x8032) takes the place of Camera Operating Mode. It carries
+// Streaming Enabled (0x8041, in hksv3.c) and the same HomeKit Camera Active, indicator and night vision as above
+// (same state, same handlers; events go to the characteristic written).
+
+static const HAPUUID kServiceType_GlobalOperatingMode = HAPUUIDCreateAppleDefined(0x8032);
+static const HAPUUID kCharType_StreamingEnabled = HAPUUIDCreateAppleDefined(0x8041);
+
+#define kIID_GlobalOperatingMode     ((uint64_t) 0x0016)
+#define kIID_GOMStreamingEnabled     ((uint64_t) 0x0017)
+#define kIID_GOMHomeKitCameraActive  ((uint64_t) 0x0018)
+#define kIID_GOMIndicator            ((uint64_t) 0x0019)
+#define kIID_GOMNightVision          ((uint64_t) 0x001A)
+
+static const HAPBoolCharacteristic gomStreamingEnabledCharacteristic = {
+    .format = kHAPCharacteristicFormat_Bool,
+    .iid = kIID_GOMStreamingEnabled,
+    .characteristicType = &kCharType_StreamingEnabled,
+    .debugDescription = "streaming-enabled",
+    .properties = { .readable = true,
+                    .writable = true,
+                    .supportsEventNotification = true,
+                    .hidden = false,
+                    .requiresTimedWrite = true,
+                    .supportsAuthorizationData = false,
+                    .ip = { .controlPoint = false, .supportsWriteResponse = false },
+                    .ble = { .supportsBroadcastNotification = false,
+                             .supportsDisconnectedNotification = false,
+                             .readableWithoutSecurity = false,
+                             .writableWithoutSecurity = false } },
+    .callbacks = { .handleRead = opmode_hksv3_streaming_read, .handleWrite = opmode_hksv3_streaming_write },
+};
+U8_CHAR(gomHomeKitActiveCharacteristic, kIID_GOMHomeKitCameraActive, kCharType_HomeKitCameraActive,
+        "homekit-camera-active", true, HandleHomeKitCameraActiveRead, HandleHomeKitCameraActiveWrite)
+U8_CHAR(gomIndicatorCharacteristic, kIID_GOMIndicator, kCharType_OperatingModeIndicator,
+        "camera-operating-mode-indicator", true, HandleIndicatorRead, HandleIndicatorWrite)
+static const HAPBoolCharacteristic gomNightVisionCharacteristic = {
+    .format = kHAPCharacteristicFormat_Bool,
+    .iid = kIID_GOMNightVision,
+    .characteristicType = &kCharType_NightVision,
+    .debugDescription = "night-vision",
+    .properties = PROPS(true, true, true),
+    .callbacks = { .handleRead = HandleNightVisionRead, .handleWrite = HandleNightVisionWrite },
+};
+
+const HAPService globalOperatingModeService = {
+    .iid = kIID_GlobalOperatingMode,
+    .serviceType = &kServiceType_GlobalOperatingMode,
+    .debugDescription = "global-operating-mode",
+    .name = NULL,
+    .properties = { .primaryService = false, .hidden = false, .ble = { .supportsConfiguration = false } },
+    .linkedServices = NULL,
+    .characteristics = (const HAPCharacteristic* const[]) { &gomStreamingEnabledCharacteristic,
+                                                            &gomHomeKitActiveCharacteristic,
+                                                            &gomIndicatorCharacteristic,
+                                                            &gomNightVisionCharacteristic,
+                                                            NULL },
+};

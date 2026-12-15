@@ -25,4 +25,11 @@ void opmode_stream_ended(void);
 
 extern const HAPService operatingModeService;
 
+// HKSV3 mode: Global Operating Mode (0x8032). Its Streaming Enabled (0x8041) is handled by these (hksv3.c).
+extern const HAPService globalOperatingModeService;
+HAPError opmode_hksv3_streaming_read(HAPAccessoryServerRef* server, const HAPBoolCharacteristicReadRequest* request,
+                                     bool* value, void* _Nullable context);
+HAPError opmode_hksv3_streaming_write(HAPAccessoryServerRef* server, const HAPBoolCharacteristicWriteRequest* request,
+                                      bool value, void* _Nullable context);
+
 #endif

@@ -45,6 +45,9 @@ struct stream {
     atomic_bool wantIdr;
     atomic_bool paused; // Suspend from the controller: send no media, keep the session (RTCP) alive
     srtp_ctx_t srtp;
+    srtp_ctx_t rxSrtp;              // rxKeys: the viewer's video keys (its RTCP)
+    srtp_ctx_t audioRxSrtp;         // rxKeys: the viewer's audio keys (its RTCP and talk-back)
+    bool rxInit, audioRxInit;
     bool connected;                 // both sockets connect()ed to the controller
     _Atomic uint64_t refusedSince;  // ms of the first ECONNREFUSED since the last RTCP (0: none)
     _Atomic uint32_t refusedCount;
@@ -52,8 +55,8 @@ struct stream {
     uint32_t tsOffset;
     uint32_t lastRtpTs;
     uint32_t pktCount, octetCount;
-    uint8_t sps[256], pps[64];
-    size_t spsLen, ppsLen;
+    uint8_t sps[256], pps[64], vps[128];
+    size_t spsLen, ppsLen, vpsLen;
     // Capture-clock calibration for RTCP SR: offset = min(raw_now - frame_ts), i.e. the frame clock in raw time.
     int64_t vClkOff, vLastMetaUs;
     bool vHaveClk;
@@ -133,8 +136,20 @@ static void log_rtcp_reports(const char* what, const uint8_t* d, size_t len, uns
 
 // Drains a socket; returns true if anything arrived. Logs at most one report every 5 s. RTP on the socket (the
 // controller's audio for two-way audio) goes to @tb, if given.
+// RTCP feedback asking for a keyframe: PSFB (206) PLI (FMT 1) or FIR (FMT 4).
+static bool rtcp_wants_key(const uint8_t* d, size_t len) {
+    size_t o = 0;
+    while (o + 4 <= len) {
+        size_t plen = ((size_t)((d[o + 2] << 8) | d[o + 3]) + 1) * 4;
+        if (d[o + 1] == 206 && ((d[o] & 0x1F) == 1 || (d[o] & 0x1F) == 4))
+            return true;
+        o += plen;
+    }
+    return false;
+}
+
 static bool drain_rtcp(int sock, srtp_ctx_t* srtp, const char* what, unsigned clockHz, uint64_t* lastLog,
-                       talkback_t* tb, bool* refused) {
+                       talkback_t* tb, bool* refused, bool* wantKey) {
     uint8_t rx[1500];
     bool any = false;
     ssize_t n;
@@ -149,6 +164,8 @@ static bool drain_rtcp(int sock, srtp_ctx_t* srtp, const char* what, unsigned cl
             continue;
         }
         size_t plain = srtp ? srtp_unprotect_rtcp(srtp, rx, (size_t) n) : 0;
+        if (plain && wantKey && rtcp_wants_key(rx, plain))
+            *wantKey = true;
         struct timespec ts;
         clock_gettime(CLOCK_MONOTONIC, &ts);
         uint64_t now = (uint64_t) ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
@@ -225,6 +242,26 @@ static void send_nal(stream_t* s, const uint8_t* nal, size_t len, bool lastOfAU,
         send_pkt(s, pkt, h + len);
         return;
     }
+    if (s->p.hevc) { // RFC 7798 FU (type 49): 2-byte payload header + 1-byte FU header
+        uint8_t ph0 = (uint8_t)((nal[0] & 0x81) | (49 << 1)), ph1 = nal[1], type = (nal[0] >> 1) & 0x3F;
+        const uint8_t* q = nal + 2;
+        size_t rest = len - 2;
+        bool first = true;
+        while (rest > 0) {
+            size_t chunk = rest > maxPayload - 3 ? maxPayload - 3 : rest;
+            bool end = chunk == rest;
+            size_t h = rtp_header(s, pkt, end && lastOfAU, ts);
+            pkt[h] = ph0;
+            pkt[h + 1] = ph1;
+            pkt[h + 2] = (uint8_t)((first ? 0x80 : 0) | (end ? 0x40 : 0) | type);
+            memcpy(pkt + h + 3, q, chunk);
+            send_pkt(s, pkt, h + 3 + chunk);
+            q += chunk;
+            rest -= chunk;
+            first = false;
+        }
+        return;
+    }
     uint8_t ind = (uint8_t)((nal[0] & 0xE0) | 28);
     uint8_t type = nal[0] & 0x1F;
     const uint8_t* p = nal + 1;
@@ -272,6 +309,65 @@ static size_t split_annexb(const uint8_t* d, size_t len, nal_t* out, size_t max)
     return count;
 }
 
+// H.265: VPS/SPS/PPS go out together in one aggregation packet (RFC 7798 type 48) before every IRAP picture.
+static void send_hevc_params(stream_t* s, uint32_t ts) {
+    uint8_t pkt[PKT_MAX + SRTP_AUTH_TAG_LEN];
+    size_t maxPayload = (size_t) s->p.mtu - 12 - SRTP_AUTH_TAG_LEN;
+    if (maxPayload > PKT_MAX - 12)
+        maxPayload = PKT_MAX - 12;
+    if (!s->vpsLen || !s->spsLen || !s->ppsLen)
+        return;
+    if (2 + 6 + s->vpsLen + s->spsLen + s->ppsLen > maxPayload) { // too big for one packet: send them one by one
+        send_nal(s, s->vps, s->vpsLen, false, ts);
+        send_nal(s, s->sps, s->spsLen, false, ts);
+        send_nal(s, s->pps, s->ppsLen, false, ts);
+        return;
+    }
+    size_t h = rtp_header(s, pkt, false, ts), o = h;
+    pkt[o++] = 48 << 1; // F=0, type 48, LayerId 0
+    pkt[o++] = 1;       // TID 1
+    const uint8_t* ps[3] = { s->vps, s->sps, s->pps };
+    size_t ns[3] = { s->vpsLen, s->spsLen, s->ppsLen };
+    for (int i = 0; i < 3; i++) {
+        pkt[o++] = (uint8_t)(ns[i] >> 8);
+        pkt[o++] = (uint8_t) ns[i];
+        memcpy(pkt + o, ps[i], ns[i]);
+        o += ns[i];
+    }
+    send_pkt(s, pkt, o);
+}
+
+static void send_frame_hevc(stream_t* s, const nal_t* nals, size_t n, uint32_t ts) {
+    bool irap = false;
+    for (size_t i = 0; i < n; i++) {
+        if (nals[i].n < 3)
+            continue;
+        uint8_t t = (nals[i].p[0] >> 1) & 0x3F;
+        if (t == 32 && nals[i].n <= sizeof s->vps) {
+            memcpy(s->vps, nals[i].p, nals[i].n);
+            s->vpsLen = nals[i].n;
+        } else if (t == 33 && nals[i].n <= sizeof s->sps) {
+            memcpy(s->sps, nals[i].p, nals[i].n);
+            s->spsLen = nals[i].n;
+        } else if (t == 34 && nals[i].n <= sizeof s->pps) {
+            memcpy(s->pps, nals[i].p, nals[i].n);
+            s->ppsLen = nals[i].n;
+        } else if (t >= 16 && t <= 21) {
+            irap = true;
+        }
+    }
+    if (irap)
+        send_hevc_params(s, ts);
+    // Sent: slices only (parameter sets went in the AP; AUD 35, SEI 39/40 dropped). Marker on the last one.
+    ssize_t last = -1;
+    for (size_t i = 0; i < n; i++)
+        if (nals[i].n >= 3 && ((nals[i].p[0] >> 1) & 0x3F) < 32)
+            last = (ssize_t) i;
+    for (size_t i = 0; i < n; i++)
+        if (nals[i].n >= 3 && ((nals[i].p[0] >> 1) & 0x3F) < 32)
+            send_nal(s, nals[i].p, nals[i].n, (ssize_t) i == last, ts);
+}
+
 static void send_frame(stream_t* s, const uint8_t* d, size_t len, int64_t tsUs) {
     nal_t nals[32];
     size_t n = split_annexb(d, len, nals, 32);
@@ -279,6 +375,10 @@ static void send_frame(stream_t* s, const uint8_t* d, size_t len, int64_t tsUs) 
     s->lastRtpTs = ts;
     clk_observe(&s->vClkOff, &s->vHaveClk, tsUs);
     s->vLastMetaUs = tsUs;
+    if (s->p.hevc) {
+        send_frame_hevc(s, nals, n, ts);
+        return;
+    }
 
     bool hasIdr = false, hasSps = false;
     for (size_t i = 0; i < n; i++) {
@@ -554,7 +654,8 @@ static void* audio_thread(void* arg) {
     uint64_t lastRrLog = 0, lastReopen = 0;
     while (!atomic_load(&s->stop)) {
         bool refused = false;
-        if (drain_rtcp(s->p.audioSock, &s->audioSrtp, "audio", s->p.audioClockHz, &lastRrLog, tb, &refused)) {
+        if (drain_rtcp(s->p.audioSock, s->audioRxInit ? &s->audioRxSrtp : &s->audioSrtp, "audio", s->p.audioClockHz,
+                       &lastRrLog, tb, &refused, NULL)) {
             atomic_store(&s->audioLastRx, now_ms());
             note_alive(s);
         }
@@ -688,10 +789,11 @@ static void* stream_thread(void* arg) {
     }
     // HomeKit live view is H.264 only and we don't transcode: an H.265 ring would go out as broken "H.264".
     // 0 = RSS_CODEC_H264 (raptor_hal.h). Ending the stream makes iOS show the camera as unavailable.
-    if (rss_ring_get_header(ring)->codec != 0) {
-        HAPLogError(&logObject, "video: ring %s codec is %u, not H.264 (0); set codec = h264 for that stream in "
+    if (rss_ring_get_header(ring)->codec != (s->p.hevc ? 1u : 0u)) {
+        HAPLogError(&logObject, "video: ring %s codec is %u, not %s; set codec = %s for that stream in "
                     "raptor.conf for HomeKit live view. Stream not started.", s->p.ringName,
-                    (unsigned) rss_ring_get_header(ring)->codec);
+                    (unsigned) rss_ring_get_header(ring)->codec, s->p.hevc ? "H.265 (1)" : "H.264 (0)",
+                    s->p.hevc ? "h265" : "h264");
         goto out;
     }
     uint32_t maxFrame = rss_ring_max_frame_size(ring);
@@ -709,6 +811,7 @@ static void* stream_thread(void* arg) {
     bool ringLive = false;   // any frame read from this ring (incarnation) yet
     bool idleLogged = false; // "main is not H.264 to take over" logged for this ring (incarnation)
     uint64_t start = now_ms(), lastRx = start, lastSr = 0, lastIdrReq = start, lastRrLog = 0, pausedSince = 0;
+    uint64_t lastPli = 0;
     uint64_t idleSince = start; // the silence budget counts from here (moved on when main can't take over)
     bool gotRx = false; // anything from the controller yet (connected-socket probation)
     uint32_t frames = 0;
@@ -718,13 +821,22 @@ static void* stream_thread(void* arg) {
     while (!atomic_load(&s->stop)) {
         // Drain anything the controller sent (RTCP RR); it's our liveness signal.
         bool refused = false;
-        if (drain_rtcp(s->p.videoSock, &s->srtp, "video", 90000, &lastRrLog, NULL, &refused)) {
+        bool wantKey = false;
+        if (drain_rtcp(s->p.videoSock, s->rxInit ? &s->rxSrtp : &s->srtp, "video", 90000, &lastRrLog, NULL, &refused,
+                       s->p.rxKeys ? &wantKey : NULL)) {
             lastRx = now_ms();
             gotRx = true;
             note_alive(s);
         }
         if (refused)
             note_refused(s);
+        if (wantKey) {
+            uint64_t t = now_ms();
+            if (t - lastPli >= 500) { // the viewer asks every second until it decodes; one IDR per 0.5 s at most
+                lastPli = t;
+                atomic_store(&s->wantIdr, true);
+            }
+        }
         if (!s->audioThreadStarted) { // otherwise the audio thread drains its own socket
             uint8_t rx[1500];
             ssize_t an;
@@ -811,7 +923,7 @@ static void* stream_thread(void* arg) {
         bool toMain = false;
         if (!ringLive && !atomic_load(&s->paused) && strcmp(s->p.ringName, "main") != 0 &&
             now_ms() - idleSince > idleLimit) {
-            if (stream_ring_codec("main") == 0) {
+            if (stream_ring_codec("main") == (s->p.hevc ? 1 : 0)) {
                 HAPLogError(&logObject, "ring %s sent no frames in %u ms; switching this session to main",
                             s->p.ringName, (unsigned)(now_ms() - start));
                 s->p.ringName = "main";
@@ -836,7 +948,7 @@ static void* stream_thread(void* arg) {
             for (int tries = 0; tries < 50 && !atomic_load(&s->stop) && !ring; tries++) {
                 usleep(100000);
                 rss_ring_t* r = rss_ring_open(s->p.ringName);
-                if (r && rss_ring_version_ok(r, NULL) && rss_ring_get_header(r)->codec == 0 && !rss_ring_stale(r))
+                if (r && rss_ring_version_ok(r, NULL) && rss_ring_get_header(r)->codec == (s->p.hevc ? 1u : 0u) && !rss_ring_stale(r))
                     ring = r;
                 else if (r)
                     rss_ring_close(r);
@@ -905,6 +1017,7 @@ bool stream_ring_info(const char* ringName, stream_ring_info_t* info) {
         info->codec = h->codec;
         info->width = h->width;
         info->height = h->height;
+        info->fps = h->fps_den ? (h->fps_num + h->fps_den / 2) / h->fps_den : 0;
     }
     rss_ring_close(r);
     return ok;
@@ -945,6 +1058,14 @@ stream_t* stream_start(const stream_params_t* p) {
         free(s);
         return NULL;
     }
+    if (p->rxKeys) {
+        s->rxInit = srtp_init(&s->rxSrtp, p->videoRxKey, p->videoRxSalt) == 0;
+        if (!s->rxInit) {
+            srtp_free(&s->srtp);
+            free(s);
+            return NULL;
+        }
+    }
     uint32_t r[2];
     FILE* f = fopen("/dev/urandom", "r");
     if (f) {
@@ -957,12 +1078,16 @@ stream_t* stream_start(const stream_params_t* p) {
     s->audioSeq = (uint16_t)(r[0] >> 16);
     s->audioTsOffset = r[1] * 2654435761u;
     if (pthread_create(&s->thread, NULL, stream_thread, s)) {
+        if (s->rxInit)
+            srtp_free(&s->rxSrtp);
         srtp_free(&s->srtp);
         free(s);
         return NULL;
     }
     if (s->p.audioEnabled && s->p.audioRingName && srtp_init(&s->audioSrtp, p->audioKey, p->audioSalt) == 0) {
         s->audioSrtpInit = true;
+        if (p->rxKeys)
+            s->audioRxInit = srtp_init(&s->audioRxSrtp, p->audioRxKey, p->audioRxSalt) == 0;
         if (pthread_create(&s->audioThread, NULL, audio_thread, s) == 0)
             s->audioThreadStarted = true;
     }
@@ -978,6 +1103,10 @@ void stream_stop(stream_t* s) {
         pthread_join(s->audioThread, NULL);
     if (s->audioSrtpInit)
         srtp_free(&s->audioSrtp);
+    if (s->audioRxInit)
+        srtp_free(&s->audioRxSrtp);
+    if (s->rxInit)
+        srtp_free(&s->rxSrtp);
     srtp_free(&s->srtp);
     if (s->p.videoSock >= 0)
         close(s->p.videoSock);

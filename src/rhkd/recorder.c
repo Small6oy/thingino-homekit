@@ -27,13 +27,18 @@
 
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
 
 #include "HAP.h"
+#include "bitrate.h"
 #include "fmp4.h"
+#include "hksv3_crypto.h"
+#include "hksv3_proto.h"
+#include "ingest.h"
 
 // RHKD_TRANSCODE=0 (build/Makefile TRANSCODE=0) leaves out the Opus -> AAC fallback with libopus and faac.
 #ifndef RHKD_TRANSCODE
@@ -93,6 +98,9 @@ static struct {
     atomic_uint width, height;
     atomic_bool audioOn;     // RecordingAudioActive
     atomic_uint audioBitrate;
+    bool hksv3;              // RHKD_MODE=hksv3: H.265 allowed, prft, clip uploads
+    atomic_bool hevc;        // the recording ring is H.265
+    uint64_t recordingId;    // ingest's recording number (sender thread)
 } r = { .lock = PTHREAD_MUTEX_INITIALIZER };
 
 #define AUDIO_RATE 16000
@@ -217,6 +225,20 @@ static uint64_t NowMs(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t) ts.tv_sec * 1000 + (uint64_t) ts.tv_nsec / 1000000;
+}
+
+// HKSV3: the wall-clock time (64-bit NTP) of a video frame: its raw-clock time via the video clock offset, moved
+// onto CLOCK_REALTIME.
+static uint64_t FrameNtp(int64_t ts) {
+    pthread_mutex_lock(&qLock);
+    bool have = vClk.have;
+    int64_t off = have ? vClk.off : 0;
+    pthread_mutex_unlock(&qLock);
+    struct timespec rt;
+    clock_gettime(CLOCK_REALTIME, &rt);
+    int64_t nowUs = (int64_t) rt.tv_sec * 1000000 + rt.tv_nsec / 1000;
+    int64_t wallUs = have ? nowUs - (RawUs() - (ts + off)) : nowUs;
+    return hksv3_unix_ms_to_ntp(wallUs > 0 ? (uint64_t) wallUs / 1000 : 0);
 }
 
 // --- queue helpers (call with qLock held) ---------------------------------------------------------------------------
@@ -488,9 +510,11 @@ static void* Reader(void* arg HAP_UNUSED) {
         AudioPump(&audio);
         if (!ring) {
             ring = rss_ring_open(ringName);
-            if (!ring || !rss_ring_version_ok(ring, NULL) || rss_ring_get_header(ring)->codec != 0) {
+            if (!ring || !rss_ring_version_ok(ring, NULL) ||
+                (rss_ring_get_header(ring)->codec != 0 && !(r.hksv3 && rss_ring_get_header(ring)->codec == 1))) {
                 if (ring) {
-                    HAPLogError(&logObject, "ring %s is not H.264; recording needs an H.264 stream", ringName);
+                    HAPLogError(&logObject, "ring %s is not H.264%s; recording needs %s stream", ringName,
+                                r.hksv3 ? " or H.265" : "", r.hksv3 ? "such a" : "an H.264");
                     rss_ring_close(ring);
                     ring = NULL;
                 }
@@ -505,11 +529,13 @@ static void* Reader(void* arg HAP_UNUSED) {
             MClkReset(&vClk); // rvd restarted: its IMP clock base may have changed
             pthread_mutex_unlock(&qLock);
             const rss_ring_header_t* h = rss_ring_get_header(ring);
+            atomic_store(&r.hevc, h->codec == 1);
             atomic_store(&r.width, h->width);
             atomic_store(&r.height, h->height);
             readSeq = atomic_load(&h->write_seq) + 1;
             ringInc = ring_incarnation(ring);
-            HAPLogInfo(&logObject, "prebuffering %s (%ux%u), %u ms", ringName, h->width, h->height, r.prebufferMs);
+            HAPLogInfo(&logObject, "prebuffering %s (%s %ux%u), %u ms", ringName, h->codec == 1 ? "H.265" : "H.264",
+                       h->width, h->height, r.prebufferMs);
         }
         (void) rss_ring_wait(ring, 100);
         for (;;) {
@@ -745,8 +771,19 @@ static bool EmitFragments(sender_t* s, uint32_t* fragSeq, int64_t* t0, uint32_t*
             }
         }
         fmp4_buf_t o = { 0 };
-        bool ok = fmp4_fragment(&o, (*fragSeq)++, base, smp, count, aud, acount, ao->next) &&
-                  SendPacket(s, "mediaFragment", o.b, o.len);
+        bool ok;
+        if (r.hksv3) { // prft (wall clock of the first sample) + moof + mdat; the same bytes go to the uploader
+            uint64_t ntp = FrameNtp(head->ts);
+            fmp4_prft(&o, 1, ntp, base);
+            ok = (atomic_load(&r.hevc) ? fmp4_fragment_hevc : fmp4_fragment)(&o, (*fragSeq)++, base, smp, count, aud,
+                                                                            acount, ao->next);
+            if (ok && !o.failed)
+                ingest_fragment(r.recordingId, ntp, (uint32_t) ((end->ts - head->ts) / 1000), o.b, o.len);
+            ok = ok && SendPacket(s, "mediaFragment", o.b, o.len);
+        } else {
+            ok = fmp4_fragment(&o, (*fragSeq)++, base, smp, count, aud, acount, ao->next) &&
+                 SendPacket(s, "mediaFragment", o.b, o.len);
+        }
         ao->next += (uint64_t) acount * AACPIPE_FRAME_SAMPLES;
         ao->frames += (uint32_t) acount;
         free(aud);
@@ -787,6 +824,8 @@ static void* Sender(void* arg HAP_UNUSED) {
         pthread_mutex_unlock(&r.lock);
 
         if (isNew) {
+            if (r.hksv3 && streaming && sentInit)
+                ingest_recording_ended(r.recordingId);
             streaming = true;
             sentInit = false;
             s.dataSeq = 1;
@@ -816,6 +855,8 @@ static void* Sender(void* arg HAP_UNUSED) {
                        (long long) s.streamId, fragSeq - 1, frames, dropped, ao.frames,
                        (unsigned) ((NowMs() - streamStart) / 1000), s.waitedMs, s.pacedMs);
             streaming = false;
+            if (r.hksv3 && sentInit)
+                ingest_recording_ended(r.recordingId);
             pthread_mutex_lock(&qLock);
             qStreaming = false;
             TrimPrebuffer();
@@ -833,9 +874,13 @@ static void* Sender(void* arg HAP_UNUSED) {
                 DropBefore(NextKey(qHead));
             frame_t* k = qHead;
             pthread_mutex_unlock(&qLock);
-            const uint8_t *sps, *pps;
-            size_t spsLen, ppsLen;
-            if (!k || !fmp4_find_params(k->data, k->len, &sps, &spsLen, &pps, &ppsLen)) {
+            const uint8_t *sps, *pps, *vps = NULL;
+            size_t spsLen, ppsLen, vpsLen = 0;
+            bool hevc = atomic_load(&r.hevc);
+            fmp4_hevc_sps_t hinfo;
+            if (!k || (hevc ? !fmp4_find_params_hevc(k->data, k->len, &vps, &vpsLen, &sps, &spsLen, &pps, &ppsLen) ||
+                                  !fmp4_hevc_parse_sps(sps, spsLen, &hinfo)
+                            : !fmp4_find_params(k->data, k->len, &sps, &spsLen, &pps, &ppsLen))) {
                 usleep(50 * 1000); // wait for a keyframe with SPS/PPS
                 continue;
             }
@@ -852,10 +897,40 @@ static void* Sender(void* arg HAP_UNUSED) {
                        aClk.have && vClk.have ? (long long) ((aClk.off - vClk.off) / 1000) : 0LL);
             pthread_mutex_unlock(&qLock);
             fmp4_buf_t o = { 0 };
-            bool ok = fmp4_init_segment(&o, w, h, sps, spsLen, pps, ppsLen, ascLen ? asc : NULL, ascLen, AUDIO_RATE) &&
-                      SendPacket(&s, "mediaInitialization", o.b, o.len);
-            HAPLogInfo(&logObject, "init segment %zu bytes (%ux%u, profile %u level %u, %s)%s", o.len, w, h, sps[1],
-                       sps[3], ascLen ? "AAC-LC 16 kHz" : "no audio", ok ? "" : " - send failed");
+            bool ok;
+            if (!r.hksv3) {
+                ok = fmp4_init_segment(&o, w, h, sps, spsLen, pps, ppsLen, ascLen ? asc : NULL, ascLen, AUDIO_RATE) &&
+                     SendPacket(&s, "mediaInitialization", o.b, o.len);
+                HAPLogInfo(&logObject, "init segment %zu bytes (%ux%u, profile %u level %u, %s)%s", o.len, w, h, sps[1],
+                           sps[3], ascLen ? "AAC-LC 16 kHz" : "no audio", ok ? "" : " - send failed");
+            } else {
+                char codecs[64];
+                if (hevc) {
+                    ok = fmp4_init_segment_hevc(&o, w, h, vps, vpsLen, sps, spsLen, pps, ppsLen, &hinfo,
+                                                ascLen ? asc : NULL, ascLen, AUDIO_RATE);
+                    fmp4_hvc1_codec(hinfo.ptl, codecs, sizeof codecs);
+                } else {
+                    ok = fmp4_init_segment(&o, w, h, sps, spsLen, pps, ppsLen, ascLen ? asc : NULL, ascLen, AUDIO_RATE);
+                    snprintf(codecs, sizeof codecs, "avc1.%02X%02X%02X", sps[1], sps[2], sps[3]);
+                }
+                if (ascLen)
+                    strncat(codecs, ",mp4a.40.2", sizeof codecs - strlen(codecs) - 1);
+                ok = ok && !o.failed;
+                if (ok) {
+                    uint32_t avg, peak, kbps = bitrate_configured_kbps("main");
+                    hksv3_bitrates(h, &avg, &peak);
+                    if (kbps > avg) {
+                        avg = kbps;
+                        peak = kbps + kbps / 10;
+                    }
+                    r.recordingId++;
+                    ingest_rendition(r.recordingId, o.b, o.len, codecs, w, h, peak * 1000, avg * 1000);
+                }
+                ok = ok && SendPacket(&s, "mediaInitialization", o.b, o.len);
+                HAPLogInfo(&logObject, "init segment %zu bytes (%ux%u, %s, %s), recording %llu%s", o.len, w, h, codecs,
+                           ascLen ? "AAC-LC 16 kHz" : "no audio", (unsigned long long) r.recordingId,
+                           ok ? "" : " - send failed");
+            }
             fmp4_buf_free(&o);
             sentInit = true;
             if (!ok)
@@ -943,6 +1018,22 @@ void recorder_set_active(bool on, uint32_t prebufferMs, uint32_t fragmentMs, uin
 void recorder_set_audio(bool on, uint32_t bitrate) {
     atomic_store(&r.audioBitrate, bitrate);
     atomic_store(&r.audioOn, on); // the AAC encoder, if needed at all, is created by the reader (AudioPump)
+}
+
+void recorder_set_hksv3(bool on) {
+    r.hksv3 = on;
+    if (on) { // recording numbers stay unique across restarts (ingest keeps them apart)
+        struct timespec ts;
+        clock_gettime(CLOCK_REALTIME, &ts);
+        r.recordingId = (uint64_t) ts.tv_sec << 16;
+    }
+}
+
+int64_t recorder_stream_id(void) {
+    pthread_mutex_lock(&r.lock);
+    int64_t id = r.conn ? r.streamId : -1;
+    pthread_mutex_unlock(&r.lock);
+    return id;
 }
 
 bool recorder_busy(void) {

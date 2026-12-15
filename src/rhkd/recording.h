@@ -8,6 +8,10 @@
 #include "HAP.h"
 #include "hds.h"
 
+// HKSV3 mode (before recording_init): no recording configuration is selected (the camera picks: 4 s prebuffer and
+// fragments), snapshots come as dataSend/open type ipcamera.snapshot, and the slim service is published.
+void recording_set_hksv3(bool on);
+
 // Loads the saved selection/state. Call before the server starts.
 void recording_init(HAPAccessoryServerRef* server, HAPPlatformKeyValueStoreRef kvs);
 
@@ -20,5 +24,7 @@ void recording_hds_closed(hds_conn_t* conn);
 void recording_camera_disabled(void);
 
 extern const HAPService recordingService;
+// HKSV3: Camera Recording Management with Active and Recording Audio Active only (same iids, same state).
+extern const HAPService recordingServiceHksv3;
 
 #endif

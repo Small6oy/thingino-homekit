@@ -40,6 +40,12 @@ on the camera.
   `audio2`, picked by codec), otherwise rad's Opus stream converted on the camera (libopus + faac). Audio is
   aligned to the video clock with raptor's media clock estimator, and recording data is paced by what the hub has
   acknowledged, so a weak uplink isn't flooded.
+- **HomeKit Secure Video 3 (experimental, off by default):** `RHKD_MODE=hksv3` (`rhkd-setup setmode hksv3` or the
+  switch on the web UI page) presents the camera the iOS/tvOS 27 way: H.265 multi-tier live view, Opus 48 kHz,
+  snapshots over the data stream, and recordings the camera itself uploads to iCloud as sealed HLS/CMAF clips over
+  HTTP/2 with mutual TLS. It needs every video stream in H.265, which `setmode` switches for you. Tested with a
+  test controller and test HTTP/2 servers, **not yet with a real Home hub and iCloud**; details and limits in
+  [docs/hksv3.md](docs/hksv3.md). Classic mode stays the default and is unchanged.
 - **Camera settings in Home:** camera on/off, night vision (raptor's IR-cut daemon), status light, snapshot
   policy (Camera Operating Mode).
 - **Web UI page:**
@@ -54,6 +60,7 @@ Tested on a **Wyze Cam v4** (T41NQ) and a **Wyze Cam v3** (T31X).
 
 - Thingino with the raptor streamer: `rvd` (video), `rad` (audio, also plays talk-back), and optionally `rmd`
   (motion). A raptor with an on-demand `aux` video stream enables per-viewer live view; rhkd uses it when present.
+- For HKSV3 mode only: a CA bundle at `/etc/ssl/certs/ca-certificates.crt` (or `RHKD_INGEST_CA`) and NTP time.
 - troglobit `mdnsd` for discovery. rhkd writes `/run/hap.service` and sends `mdnsd` a SIGHUP.
 - **Codecs:** at least one video stream (main or sub) set to `codec = h264`, and Opus on one of rad's audio
   outputs in `/etc/raptor.conf`: `[audio] codec = opus`, or, with a rad that has extra outputs, for example
@@ -77,6 +84,10 @@ make -C build CROSS=mipsel-linux-musl-
 ```
 
 The output is `build/out/rhkd` and `build/out/hap-setupgen` (setup code generator).
+
+mbedTLS is built with rhkd's own configuration (`src/config/rhkd_mbedtls_config.h`: the TLS 1.2 client, curves
+and ciphers HomeKit and the HKSV3 upload need, nothing else). The HTTP/2 client for HKSV3 uploads is rhkd's own
+(`src/rhkd/h2c.c`), with host tests and a fuzzer in `tools/h2c-test`.
 
 **Audio options** (make variables):
 
@@ -120,6 +131,7 @@ helper and the web UI page. If there is no pairing store yet, it creates one. It
 | `RHKD_NAME` | hostname | Name shown when adding the camera |
 | `RHKD_STORE` | `/etc/homekit/store` | Pairing store (keys and pairings) |
 | `RHKD_LOG_LEVEL` | `2` | 0 none, 1 default, 2 info, 3 debug |
+| `RHKD_MODE` | `classic` | `hksv3`: HomeKit Secure Video 3, **experimental** (set with `rhkd-setup setmode`, which also switches the codecs) |
 | `RHKD_DOORBELL` | `false` | `true`: a video doorbell (Doorbell service, rung by `rhkd-setup ring`). Remove the camera from Home and add it again after changing it |
 | `RHKD_VIDEO_RING` | `auto` | `auto` (`aux` when present, else by requested bitrate), `main`, `sub` or `aux` |
 | `RHKD_SNAPSHOT_RING` | `jpeg1` | JPEG channel used for snapshots |
@@ -133,6 +145,7 @@ helper and the web UI page. If there is no pairing store yet, it creates one. It
 | `RHKD_PREBUFFER_MAX_KB` | `4096` | Memory for the recording prebuffer; oldest GOPs are dropped above it |
 | `RHKD_BACKLOG_MAX_KB` | `6144` | Memory for the backlog while a recording is sent over a slow link |
 | `RHKD_BACKLOG_PACE_PCT` | `200` | From the open, a recording is sent at most this % of the stream's bit rate; `0` = as fast as the hub acknowledges |
+| `RHKD_INGEST_KEEP_KB` | `1024` | HKSV3: recent recording fragments kept for clip uploads (at least 256; never fewer than the newest 2 fragments) |
 
 ## Pairing helper
 
@@ -143,7 +156,16 @@ rhkd-setup newcode     # new setup code (also unpairs)
 rhkd-setup codecs      # current codecs and whether HomeKit can use them
 rhkd-setup fixcodecs   # if no audio output is Opus, switch [audio] to Opus; if no stream is H.264, the substream to H.264
 rhkd-setup ring        # ring the doorbell (RHKD_DOORBELL=true): sends rhkd SIGUSR1
+rhkd-setup setmode hksv3|classic   # HKSV3 (experimental) or classic; switches every video stream to H.265 / H.264
 ```
+
+`rhkd --check-db` checks the accessory database for the current `RHKD_MODE` and `RHKD_DOORBELL` (unique IIDs,
+attribute count) without starting; rhkd runs the same check at start. `tools/db-check` runs it under qemu-user for
+both modes with the doorbell on and off.
+
+## Matter
+
+Matter support (`rmtd`) lives in its own repository: <https://github.com/Small6oy/thingino-matter>.
 
 ## Notes
 

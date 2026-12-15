@@ -72,6 +72,7 @@ extern void AppInitialize(
         HAPAccessoryServerCallbacks* hapAccessoryServerCallbacks);
 extern void AppDeinitialize();
 extern void AppAccessoryServerStart(void);
+extern int AppCheckDatabase(void);
 extern void AccessoryServerHandleUpdatedState(HAPAccessoryServerRef* server, void* _Nullable context);
 extern const HAPAccessory* AppGetAccessoryInfo();
 
@@ -289,6 +290,8 @@ int main(int argc, char* _Nullable argv[_Nullable]) {
         puts(RHKD_VERSION);
         return 0;
     }
+    if (argc > 1 && argv[1] && strcmp(argv[1], "--check-db") == 0)
+        return AppCheckDatabase();
     HAPAssert(HAPGetCompatibilityVersion() == HAP_COMPATIBILITY_VERSION);
 
     // Initialize global platform objects.

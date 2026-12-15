@@ -8,6 +8,11 @@
 #   rhkd-setup provision  create a store with a new setup code if there is none (used by install/boot)
 #   rhkd-setup codecs     JSON: camera codecs and whether HomeKit can use them (H.264 video, Opus audio on rad's
 #                         "audio" or, with rad's dual-codec output, "audio2")
+#   rhkd-setup setmode hksv3|classic
+#                         HomeKit Secure Video 3 (iOS/tvOS 27) needs H.265: "hksv3" switches EVERY video stream with a
+#                         raptor.conf section (main, sub, aux) to H.265 and audio to Opus; "classic" switches them
+#                         back to H.264. Saved to raptor.conf and RHKD_MODE in /etc/default/rhkd; rvd, the RTSP
+#                         server and rhkd restart. The pairing is kept (Home re-reads the camera's services).
 #   rhkd-setup fixcodecs  make them HomeKit-compatible: if neither audio output is Opus, audio -> opus; if neither
 #                         stream is H.264, sub -> h264.
 #                         Applied live and saved to raptor.conf; the RTSP server restarts so clients re-read SDP.
@@ -27,6 +32,7 @@ RAPTOR_CONF=/etc/raptor.conf
 RHKD_STORE=/etc/homekit/store
 RHKD_NAME=
 RHKD_DOORBELL=false
+RHKD_MODE=classic
 # shellcheck disable=SC1090
 [ -f "$DEFAULTS" ] && . "$DEFAULTS"
 SETUP_TXT=$(dirname "$RHKD_STORE")/setup.txt
@@ -52,6 +58,7 @@ status() {
 	printf '{"running":%s,"pid":%s,"paired":%s,"controllers":%s,"discoverable":%s,"name":%s,"config_number":%s,' \
 		"$([ -n "$pid" ] && echo true || echo false)" "${pid:-null}" "$paired" "$count" \
 		"$([ "$sf" = 1 ] && echo true || echo false)" "$(json_str "$name")" "${cn:-null}"
+	printf '"mode":%s,' "$(json_str "${RHKD_MODE:-classic}")"
 	printf '"setup_code":%s,"setup_payload":%s,"setup_id":%s,"category":%s,"doorbell":%s,"version":%s,"codecs":%s}\n' \
 		"$(json_str "$(line 2)")" "$(json_str "$(line 6)")" "$(json_str "$(line 5)")" "$CATEGORY" "$DOORBELL" \
 		"$(json_str "$(rhkd --version 2>/dev/null | head -n 1)")" "$(codecs)"
@@ -80,6 +87,14 @@ audio_enabled() {
 video_codec() {
 	c=$(raptorctl rvd status 2>/dev/null | grep -o "\"chn\":$1,[^}]*" | sed -n 's/.*"codec":\([0-9]*\).*/\1/p')
 	case "$c" in 0) echo h264 ;; 1) echo h265 ;; '') ;; *) echo "codec$c" ;; esac
+}
+
+# Video streams that have a raptor.conf section, as "chn:section:codec" lines (codec h264/h265/codecN).
+# JPEG channels have no section and are left out.
+video_streams() {
+	raptorctl rvd status 2>/dev/null | grep -o '"chn":[0-9]*,[^}]*"section":"[a-z0-9]*"' |
+		sed -n 's/"chn":\([0-9]*\),.*"codec":\([0-9]*\),.*"section":"\([a-z0-9]*\)"/\1:\3:\2/p' |
+		sed -e 's/:0$/:h264/' -e 's/:1$/:h265/'
 }
 
 # Main output's codec. Multi-output rad also has "codec" inside its "outputs" array, so drop that first.
@@ -111,15 +126,20 @@ codecs() {
 	fi
 	m=$(video_codec 0)
 	s=$(video_codec 1)
+	x=$(video_streams | sed -n 's/^[0-9]*:stream2://p')
 	vok=false
 	{ [ "$m" = h264 ] || [ "$s" = h264 ]; } && vok=true
+	# HKSV3: every stream H.265 (live view tiers and recordings all come from them).
+	hok=true
+	video_streams | grep -qv ':h265$' && hok=false
+	[ -n "$(video_streams)" ] || hok=false
 	mot=false
 	raptorctl rvd ivs-status 2>/dev/null | grep -q '"active":true' && mot=true
 	aok=false
 	[ "$aen" = true ] && opus_ok && aok=true
-	printf '{"audio":%s,"audio2":%s,"audio3":%s,"main":%s,"sub":%s,"video_ok":%s,"audio_ok":%s,"audio_enabled":%s,"motion":%s}' \
-		"$(json_str "$a")" "$(json_str "$a2")" "$(json_str "$a3")" "$(json_str "$m")" "$(json_str "$s")" "$vok" "$aok" \
-		"$aen" "$mot"
+	printf '{"audio":%s,"audio2":%s,"audio3":%s,"main":%s,"sub":%s,"aux":%s,"video_ok":%s,"hksv3_video_ok":%s,"audio_ok":%s,"audio_enabled":%s,"motion":%s}' \
+		"$(json_str "$a")" "$(json_str "$a2")" "$(json_str "$a3")" "$(json_str "$m")" "$(json_str "$s")" "$(json_str "$x")" \
+		"$vok" "$hok" "$aok" "$aen" "$mot"
 }
 
 fail() {
@@ -173,6 +193,47 @@ ring() {
 	kill -USR1 "$pid"
 }
 
+# setmode hksv3|classic: all video streams to H.265 (hksv3) or H.264 (classic), Opus audio, RHKD_MODE saved.
+setmode() {
+	case "$1" in
+		hksv3) want=h265 ;;
+		classic) want=h264 ;;
+		*) fail "mode must be hksv3 or classic" || return 1 ;;
+	esac
+	streams=$(video_streams)
+	[ -n "$streams" ] || fail "rvd is not running (no video streams to switch)" || return 1
+	changed=
+	for l in $streams; do
+		chn=${l%%:*}; rest=${l#*:}; sec=${rest%%:*}; cur=${rest#*:}
+		[ "$cur" = "$want" ] && continue
+		raptorctl config set "$sec" codec "$want" >/dev/null || fail "cannot set [$sec] codec = $want in raptor.conf" || return 1
+		logger -t rhkd-setup "[$sec] (channel $chn) codec $cur -> $want for HomeKit mode $1"
+		changed=1
+	done
+	if audio_enabled && ! opus_ok; then
+		raptorctl rad set-codec opus >/dev/null || fail "rad did not switch to Opus (raptorctl rad set-codec opus)" || return 1
+		raptorctl config set audio codec opus >/dev/null || fail "cannot set [audio] codec = opus in raptor.conf" || return 1
+		changed=1
+	fi
+	if grep -q '^RHKD_MODE=' "$DEFAULTS" 2>/dev/null; then
+		sed -i "s/^RHKD_MODE=.*/RHKD_MODE=$1/" "$DEFAULTS" || fail "cannot write RHKD_MODE to $DEFAULTS" || return 1
+	else
+		printf '\n# HomeKit mode: classic (H.264 live view + HKSV) or hksv3 (iOS/tvOS 27, all streams H.265).\nRHKD_MODE=%s\n' "$1" >>"$DEFAULTS" ||
+			fail "cannot write RHKD_MODE to $DEFAULTS" || return 1
+	fi
+	RHKD_MODE=$1
+	if [ -n "$changed" ]; then
+		# Codec changes need a full rvd restart (a live switch left a channel failing, see fixcodecs).
+		raptorctl rvd restart >/dev/null
+		sleep 8
+		raptorctl rsd restart >/dev/null
+		sleep 2
+	fi
+	stop_rhkd
+	start_rhkd
+	logger -t rhkd-setup "HomeKit mode set to $1"
+}
+
 stop_rhkd() { [ -x "$INIT" ] && "$INIT" stop >/dev/null 2>&1; }
 start_rhkd() { [ -x "$INIT" ] && "$INIT" start >/dev/null 2>&1; }
 
@@ -220,6 +281,7 @@ case "$1" in
 		;;
 	codecs) codecs; echo ;;
 	ring) ring || exit 1 ;;
+	setmode) setmode "$2" && status || exit 1 ;;
 	fixcodecs) fixcodecs || exit 1 ;;
 	provision)
 		if [ -f "$RHKD_STORE/40.10" ] && [ -f "$SETUP_TXT" ]; then
@@ -229,7 +291,7 @@ case "$1" in
 		fi
 		;;
 	*)
-		echo "Usage: $0 {status|unpair|newcode|provision|codecs|fixcodecs|ring}" >&2
+		echo "Usage: $0 {status|unpair|newcode|provision|codecs|fixcodecs|ring|setmode hksv3|classic}" >&2
 		exit 1
 		;;
 esac
