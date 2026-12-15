@@ -14,6 +14,7 @@
 #                         With the microphone off ([audio] enabled = false, rad not running) only raptor.conf's
 #                         codec is set, ready for when it is turned on; "codecs" reports "audio_enabled":false.
 #                         On failure the last line on stderr says what failed.
+#   rhkd-setup ring       ring the doorbell in Home (RHKD_DOORBELL=true); run by the camera's doorbell button
 #
 # Store layout (HomeKitADK POSIX key-value store, files named <domain>.<key> in hex):
 #   40.10 SRP salt (16) + verifier (384)   40.11 setup ID + NUL   -> setup code material, kept by unpair
@@ -25,11 +26,15 @@ DEFAULTS=/etc/default/rhkd
 RAPTOR_CONF=/etc/raptor.conf
 RHKD_STORE=/etc/homekit/store
 RHKD_NAME=
+RHKD_DOORBELL=false
 # shellcheck disable=SC1090
 [ -f "$DEFAULTS" ] && . "$DEFAULTS"
 SETUP_TXT=$(dirname "$RHKD_STORE")/setup.txt
 INIT=/etc/init.d/S98rhkd
-CATEGORY=17 # IP camera
+case "$RHKD_DOORBELL" in
+	true | 1 | yes) DOORBELL=true CATEGORY=18 ;; # video doorbell
+	*) DOORBELL=false CATEGORY=17 ;;             # IP camera
+esac
 
 json_str() { printf '"%s"' "$(printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g')"; }
 
@@ -47,8 +52,8 @@ status() {
 	printf '{"running":%s,"pid":%s,"paired":%s,"controllers":%s,"discoverable":%s,"name":%s,"config_number":%s,' \
 		"$([ -n "$pid" ] && echo true || echo false)" "${pid:-null}" "$paired" "$count" \
 		"$([ "$sf" = 1 ] && echo true || echo false)" "$(json_str "$name")" "${cn:-null}"
-	printf '"setup_code":%s,"setup_payload":%s,"setup_id":%s,"category":%s,"version":%s,"codecs":%s}\n' \
-		"$(json_str "$(line 2)")" "$(json_str "$(line 6)")" "$(json_str "$(line 5)")" "$CATEGORY" \
+	printf '"setup_code":%s,"setup_payload":%s,"setup_id":%s,"category":%s,"doorbell":%s,"version":%s,"codecs":%s}\n' \
+		"$(json_str "$(line 2)")" "$(json_str "$(line 6)")" "$(json_str "$(line 5)")" "$CATEGORY" "$DOORBELL" \
 		"$(json_str "$(rhkd --version 2>/dev/null | head -n 1)")" "$(codecs)"
 }
 
@@ -156,6 +161,18 @@ fixcodecs() {
 	echo
 }
 
+ring() {
+	[ "$DOORBELL" = true ] || {
+		echo "doorbell is off (RHKD_DOORBELL in $DEFAULTS)" >&2
+		return 1
+	}
+	pid=$(pidof rhkd) || {
+		echo "rhkd is not running" >&2
+		return 1
+	}
+	kill -USR1 "$pid"
+}
+
 stop_rhkd() { [ -x "$INIT" ] && "$INIT" stop >/dev/null 2>&1; }
 start_rhkd() { [ -x "$INIT" ] && "$INIT" start >/dev/null 2>&1; }
 
@@ -202,6 +219,7 @@ case "$1" in
 		status
 		;;
 	codecs) codecs; echo ;;
+	ring) ring || exit 1 ;;
 	fixcodecs) fixcodecs || exit 1 ;;
 	provision)
 		if [ -f "$RHKD_STORE/40.10" ] && [ -f "$SETUP_TXT" ]; then
@@ -211,7 +229,7 @@ case "$1" in
 		fi
 		;;
 	*)
-		echo "Usage: $0 {status|unpair|newcode|provision|codecs|fixcodecs}" >&2
+		echo "Usage: $0 {status|unpair|newcode|provision|codecs|fixcodecs|ring}" >&2
 		exit 1
 		;;
 esac

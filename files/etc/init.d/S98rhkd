@@ -17,6 +17,7 @@ RHKD_ENABLED=true
 RHKD_STORE=/etc/homekit/store
 RHKD_NAME=
 RHKD_LOG_LEVEL=2
+RHKD_DOORBELL=false
 # shellcheck disable=SC1090
 [ -f "$DEFAULTS" ] && . "$DEFAULTS"
 # Resolved here, not in start(): the supervisor re-runs this script, which resets and re-reads the settings.
@@ -36,7 +37,7 @@ supervise() {
 	trap 'kill -TERM "$child" 2>/dev/null; wait "$child"; exit 0' TERM INT
 	while :; do
 		RHKD_STORE="$RHKD_STORE" RHKD_NAME="$RHKD_NAME" RHKD_SERIAL="$RHKD_SERIAL" \
-			RHKD_LOG_LEVEL="$RHKD_LOG_LEVEL" RHKD_SYSLOG=1 \
+			RHKD_LOG_LEVEL="$RHKD_LOG_LEVEL" RHKD_SYSLOG=1 RHKD_DOORBELL="$RHKD_DOORBELL" \
 			RHKD_VIDEO_RING="$RHKD_VIDEO_RING" RHKD_SNAPSHOT_RING="$RHKD_SNAPSHOT_RING" \
 			RHKD_MOTION_MIN_HITS="$RHKD_MOTION_MIN_HITS" RHKD_MOTION_WINDOW_MS="$RHKD_MOTION_WINDOW_MS" \
 			RHKD_MOTION_HOLD_SEC="$RHKD_MOTION_HOLD_SEC" RHKD_AUDIO_CLOCK="$RHKD_AUDIO_CLOCK" \

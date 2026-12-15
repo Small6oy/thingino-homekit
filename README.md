@@ -31,6 +31,9 @@ on the camera.
   and counts only the classes in `[motion] record_classes` (unset: every class; `none`: never). Without such a
   model nothing changes.
 - **Microphone mute.**
+- **Video doorbell** (`RHKD_DOORBELL=true`): the camera is added to Home as a video doorbell, and a press of the
+  camera's button (`rhkd-setup ring`, wired to the button by the firmware) rings it: a doorbell notification in Home
+  and a trigger for automations. Off by default.
 - **HomeKit Secure Video:** recordings on motion, with a 4 s prebuffer, in the Home timeline (needs an
   iCloud+ plan and a home hub). Video is raptor's main H.264 stream as is, in fragmented MP4 over the HomeKit
   Data Stream. Audio is AAC-LC 16 kHz: taken as is from a rad output that carries it (`audio3`, `audio` or
@@ -117,6 +120,7 @@ helper and the web UI page. If there is no pairing store yet, it creates one. It
 | `RHKD_NAME` | hostname | Name shown when adding the camera |
 | `RHKD_STORE` | `/etc/homekit/store` | Pairing store (keys and pairings) |
 | `RHKD_LOG_LEVEL` | `2` | 0 none, 1 default, 2 info, 3 debug |
+| `RHKD_DOORBELL` | `false` | `true`: a video doorbell (Doorbell service, rung by `rhkd-setup ring`). Remove the camera from Home and add it again after changing it |
 | `RHKD_VIDEO_RING` | `auto` | `auto` (`aux` when present, else by requested bitrate), `main`, `sub` or `aux` |
 | `RHKD_SNAPSHOT_RING` | `jpeg1` | JPEG channel used for snapshots |
 | `RHKD_MOTION_MIN_HITS` / `_WINDOW_MS` / `_HOLD_SEC` | `2` / `3000` / `10` | Motion debounce |
@@ -138,6 +142,7 @@ rhkd-setup unpair      # forget all pairings (keeps the setup code)
 rhkd-setup newcode     # new setup code (also unpairs)
 rhkd-setup codecs      # current codecs and whether HomeKit can use them
 rhkd-setup fixcodecs   # if no audio output is Opus, switch [audio] to Opus; if no stream is H.264, the substream to H.264
+rhkd-setup ring        # ring the doorbell (RHKD_DOORBELL=true): sends rhkd SIGUSR1
 ```
 
 ## Notes
