@@ -81,7 +81,7 @@ typedef struct {
     uint64_t keyNumber;
     char host[256];
     uint16_t port;
-    char base[512]; // path, starts and ends with '/'
+    char base[INGEST_URL_MAX]; // path, starts and ends with '/'
 } clip_t;
 
 static struct {
@@ -317,16 +317,20 @@ static bool parse_url(clip_t* c, const char* url) {
         return false;
     const char* h = url + 8;
     const char* slash = strchr(h, '/');
-    if (!slash || url[strlen(url) - 1] != '/' || strlen(slash) >= sizeof c->base)
+    const char* end = h + strlen(h);
+    const char* hostEnd = slash ? slash : end;
+    size_t pl = slash ? strlen(slash) : 0;
+    bool addSlash = pl == 0 || slash[pl - 1] != '/';
+    if (pl + (addSlash ? 1 : 0) >= sizeof c->base)
         return false;
-    const char* colon = memchr(h, ':', (size_t) (slash - h));
-    size_t hl = (size_t) ((colon ? colon : slash) - h);
+    const char* colon = memchr(h, ':', (size_t) (hostEnd - h));
+    size_t hl = (size_t) ((colon ? colon : hostEnd) - h);
     if (hl == 0 || hl >= sizeof c->host)
         return false;
     memcpy(c->host, h, hl);
     c->host[hl] = 0;
     c->port = colon ? (uint16_t) atoi(colon + 1) : 443;
-    snprintf(c->base, sizeof c->base, "%s", slash);
+    snprintf(c->base, sizeof c->base, "%s%s", slash ? slash : "", addSlash ? "/" : "");
     return c->port != 0;
 }
 
@@ -500,7 +504,7 @@ typedef struct {
 
 // One PUT under the clip folder; once more after a 503 or a broken connection. 0 ok, -1 failed, -2 auth refused.
 static int put_obj(up_t* u, const char* rel, const char* ctype, const uint8_t* body, size_t len, const char* extinf) {
-    char path[640];
+    char path[INGEST_URL_MAX + 128];
     snprintf(path, sizeof path, "%ssession_%" PRIu64 "/%s", u->c->base, u->folder, rel);
     const char* names[] = { "user-agent", "content-type", "x-extinf-duration" };
     const char* values[] = { g.ua, ctype, extinf };

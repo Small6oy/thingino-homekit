@@ -1,7 +1,7 @@
 # HKSV3 in rhkd (HomeKit Secure Video 3, iOS/tvOS 27)
 
-**Experimental.** Tested against a test controller and test HTTP/2 servers only, not yet with a real Home hub and
-iCloud. Classic mode stays the default.
+**Experimental.** Since 0.12.1 it records to iCloud with a real Home hub (iOS 27, two cameras: Wyze Cam v3 / T31
+and Wyze Cam v4 / T41). Classic mode stays the default.
 
 Opt-in: `RHKD_MODE=hksv3` in `/etc/default/rhkd`, set with `rhkd-setup setmode hksv3` or the **HomeKit Secure Video 3**
 switch on the HomeKit page. HKSV3 needs H.265, so turning it on switches **every** video stream (main, sub, aux) to
@@ -49,10 +49,26 @@ stream services. rhkd checks at start that no IID is used twice (`rhkd --check-d
   (8.5 M runs, no crash); `tools/h2put-test/interop.sh` against nginx, h2o and Caddy (mutual TLS, early 401):
   60/60 bodies byte-identical; TLS + h2 to Apple, iCloud, Google and Cloudflare front ends.
 
+- With a real Home hub (0.12.1, 2026-12-16): pairing in HKSV3 mode, H.265 live view (tiers 1 and 2) with Opus,
+  snapshots over the data stream, provisioning (CSR, certificate, Camera Key, publishing point), motion-triggered
+  recordings with the hub's record / do-not-record verdicts, uploads to Apple's ingest over TLS 1.2 + HTTP/2
+  (ECDHE-ECDSA ChaCha20-Poly1305), clips play in the Home app. Provisioning survives an rhkd restart.
+- Apple's publishing point: a ~770-byte https URL (type 1), then each server CA as its own type-2 item. 0.12.0 read
+  the URL into 512 bytes and refused it ("error updating the setting" in Home); 0.12.1 takes up to 2 KB.
+
+## Limits seen with a real hub
+
+- Every stream is H.265 in this mode, so anything that only takes H.264 shows no picture: raptor's WebRTC page
+  (`/preview.html`) and a Matter camera bridge, for example.
+- A weak Wi-Fi uplink: Home's live view (even behind the settings screen) and the recording setup share it with
+  every other reader of the camera. With the main stream above what the link can send, the setup times out and Home
+  shows "error updating the setting". Keep the main stream's bitrate well under the uplink (one camera needed
+  3 Mbit/s -> 1.5 Mbit/s, keyframe every 2 s).
+- `rhkd --hksv3-status` and the start-up log name why a camera is not provisioned.
+
 ## Not tested / not built
 
-- A real Home hub (tvOS/HomePod 27) and real iCloud uploads: needs the camera added in Home with such a hub.
-- Talk-back in hksv3 mode, motion-triggered recording from a hub, Needs Update renewal (53 days).
+- Talk-back in hksv3 mode, Needs Update renewal (53 days).
 - Not built: WebRTC Stream Management (needed for viewing from away), Buffer Event queue, Motion Zones,
   Contributing Sensors.
 - mbedTLS 2.28 speaks TLS 1.2 only (Apple's ingest answers TLS 1.2 today) and does not match IP addresses in

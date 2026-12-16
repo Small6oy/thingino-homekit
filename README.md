@@ -43,9 +43,9 @@ on the camera.
 - **HomeKit Secure Video 3 (experimental, off by default):** `RHKD_MODE=hksv3` (`rhkd-setup setmode hksv3` or the
   switch on the web UI page) presents the camera the iOS/tvOS 27 way: H.265 multi-tier live view, Opus 48 kHz,
   snapshots over the data stream, and recordings the camera itself uploads to iCloud as sealed HLS/CMAF clips over
-  HTTP/2 with mutual TLS. It needs every video stream in H.265, which `setmode` switches for you. Tested with a
-  test controller and test HTTP/2 servers, **not yet with a real Home hub and iCloud**; details and limits in
-  [docs/hksv3.md](docs/hksv3.md). Classic mode stays the default and is unchanged.
+  HTTP/2 with mutual TLS. It needs every video stream in H.265, which `setmode` switches for you. Since 0.12.1 it
+  records to iCloud with a real Home hub (two Wyze cameras, T31 and T41); it stays experimental while it gets more
+  use. Details and limits in [docs/hksv3.md](docs/hksv3.md). Classic mode stays the default and is unchanged.
 - **Camera settings in Home:** camera on/off, night vision (raptor's IR-cut daemon), status light, snapshot
   policy (Camera Operating Mode).
 - **Web UI page:**
@@ -158,6 +158,9 @@ rhkd-setup fixcodecs   # if no audio output is Opus, switch [audio] to Opus; if 
 rhkd-setup ring        # ring the doorbell (RHKD_DOORBELL=true): sends rhkd SIGUSR1
 rhkd-setup setmode hksv3|classic   # HKSV3 (experimental) or classic; switches every video stream to H.265 / H.264
 ```
+
+`rhkd --hksv3-status` prints whether the stored HKSV3 credentials are usable, and why not (read-only, next to
+a running rhkd).
 
 `rhkd --check-db` checks the accessory database for the current `RHKD_MODE` and `RHKD_DOORBELL` (unique IIDs,
 attribute count) without starting; rhkd runs the same check at start. `tools/db-check` runs it under qemu-user for

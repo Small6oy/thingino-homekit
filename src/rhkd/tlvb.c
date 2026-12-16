@@ -81,18 +81,34 @@ bool tlv_next(const uint8_t* buf, size_t len, size_t* pos, uint8_t* type, uint8_
     return true;
 }
 
+// The first item of `type`, its fragments merged. Items of other types are skipped whatever their size (a server
+// CA list of several KB may come before the item asked for).
 bool tlv_get(const uint8_t* buf, size_t len, uint8_t type, void* out, size_t cap, size_t* outLen) {
-    size_t pos = 0;
-    uint8_t t;
-    static uint8_t tmp[2048];
-    size_t n;
-    while (tlv_next(buf, len, &pos, &t, tmp, sizeof tmp, &n)) {
-        if (t == type) {
-            if (n > cap)
+    size_t p = 0;
+    while (p + 2 <= len) {
+        uint8_t t = buf[p];
+        size_t got = 0;
+        bool first = true;
+        for (;;) {
+            if (p + 2 > len || (!first && buf[p] != t))
+                break;
+            size_t n = buf[p + 1];
+            if (p + 2 + n > len)
                 return false;
-            memcpy(out, tmp, n);
+            if (t == type) {
+                if (got + n > cap)
+                    return false;
+                memcpy((uint8_t*) out + got, buf + p + 2, n);
+            }
+            got += n;
+            p += 2 + n;
+            first = false;
+            if (n != 255)
+                break;
+        }
+        if (t == type) {
             if (outLen)
-                *outLen = n;
+                *outLen = got;
             return true;
         }
     }

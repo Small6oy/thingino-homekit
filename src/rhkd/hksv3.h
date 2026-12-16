@@ -55,4 +55,6 @@ extern const HAPService cameraKeyService;
 extern const HAPService clientCertificateService;
 extern const HAPBoolCharacteristic motionEnabledCharacteristic;
 
+int hksv3_status_main(HAPPlatformKeyValueStoreRef kvs);
+
 #endif

@@ -120,6 +120,12 @@ enum {
     HKSV3_KEY_AUTH_FAILED = 0x18, // the service answered 401: Needs Update until new credentials arrive
 };
 #define HKSV3_POINT_MAX 16384
+
+// Why the stored credentials can't be used, or NULL when they can.
+const char* hksv3_prov_problem(const hksv3_kv_t* kv, uint64_t nowS);
+
+// For the log: item types and lengths, and the URL's host (never its path).
+void hksv3_point_describe(const uint8_t* val, size_t len, char* out, size_t cap);
 #define HKSV3_CERT_MAX 8192
 #define HKSV3_KEY_MAX 256
 

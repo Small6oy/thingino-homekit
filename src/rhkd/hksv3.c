@@ -877,11 +877,16 @@ static HAPError HandlePointWrite(
     pthread_mutex_lock(&h.kvLock);
     int rc = hksv3_prov_set_point(&h.kv, gBig, n);
     pthread_mutex_unlock(&h.kvLock);
+    char what[256];
+    hksv3_point_describe(gBig, n, what, sizeof what);
     if (rc) {
-        HAPLogError(&logObject, "publishing point refused (not an https URL ending in /).");
+        HAPLogError(&logObject, "publishing point refused (no https URL in type 1): %s.", what);
         return kHAPError_InvalidData;
     }
-    HAPLogInfo(&logObject, "%s.", n ? "publishing point received" : "publishing point cleared");
+    if (n)
+        HAPLogInfo(&logObject, "publishing point received: %s.", what);
+    else
+        HAPLogInfo(&logObject, "publishing point cleared.");
     StatusMaybeChanged();
     return kHAPError_None;
 }
@@ -1026,12 +1031,14 @@ void hksv3_init(HAPAccessoryServerRef* server, HAPPlatformKeyValueStoreRef kvs) 
     for (int i = 0; i < kMtSessions; i++)
         h.mt[i].pending.videoSock = h.mt[i].pending.audioSock = -1;
     h.switches = hksv3_prov_switches(&h.kv);
-    h.needsUpdate = hksv3_prov_needs_update(&h.kv, NowS());
+    const char* problem = hksv3_prov_problem(&h.kv, NowS());
+    h.needsUpdate = problem != NULL;
     h.lastStatusCheck = HAPPlatformClockGetCurrent();
     LoadTiers();
-    HAPLogInfo(&logObject, "HKSV3 mode (experimental): streaming %s, multi-tier %s, motion %s; %s.",
+    HAPLogInfo(&logObject, "HKSV3 mode (experimental): streaming %s, multi-tier %s, motion %s; %s%s.",
                h.switches & HKSV3_SW_STREAMING ? "on" : "off", h.switches & HKSV3_SW_RTP ? "on" : "off",
-               h.switches & HKSV3_SW_MOTION ? "on" : "off", h.needsUpdate ? "not provisioned" : "provisioned");
+               h.switches & HKSV3_SW_MOTION ? "on" : "off", h.needsUpdate ? "not provisioned: " : "provisioned",
+               problem ? problem : "");
 
     // User-Agent: HKSV/3.0 rhkd/<version> (Thingino; <image>; <build>), from /etc/os-release where it has them.
     char model[64] = "camera", fw[64] = "unknown", line[160];
@@ -1341,3 +1348,12 @@ const HAPService clientCertificateService = {
 static const HAPCharacteristic* const kStatusActiveChar = (const HAPCharacteristic*) &mtStatusActiveCharacteristic;
 static const HAPCharacteristic* const kCertStatusChar = (const HAPCharacteristic*) &certStatusCharacteristic;
 static const HAPCharacteristic* const kKeyIdChar = (const HAPCharacteristic*) &cameraKeyIdCharacteristic;
+
+// rhkd --hksv3-status: the stored credentials' state, read-only, for a camera whose rhkd keeps running.
+int hksv3_status_main(HAPPlatformKeyValueStoreRef kvs) {
+    h.kvs = kvs;
+    h.kv = (hksv3_kv_t) { .ctx = NULL, .get = KvGet, .set = KvSet, .del = KvDel };
+    const char* problem = hksv3_prov_problem(&h.kv, NowS());
+    printf("hksv3: %s%s\n", problem ? "not provisioned: " : "provisioned", problem ? problem : "");
+    return problem ? 1 : 0;
+}

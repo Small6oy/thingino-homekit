@@ -4,6 +4,16 @@ Release notes for each version, with resource tables, are on the
 [GitHub releases page](https://github.com/Small6oy/thingino-homekit/releases). This file lists the changes from
 0.12.0 on.
 
+## 0.12.1
+
+- **HKSV3 works with a real Home hub.** Apple's publishing point is a ~770-byte URL; 0.12.0 read it into 512 bytes and
+  refused it, so Home showed "error updating the setting" for Stream & Allow Recording. URLs up to 2 KB are taken now,
+  and the TLV reader skips large items before the one it wants (a server CA list of several KB). Tested on two
+  cameras with a real hub: recordings upload to iCloud and play in the Home app.
+- **Why not provisioned:** the start-up log says why the stored HKSV3 credentials can't be used, and
+  `rhkd --hksv3-status` prints it without stopping rhkd.
+- Tests: `tools/hksv3-test` adds Apple's publishing point layout (124 checks).
+
 ## 0.12.0
 
 - **HomeKit Secure Video 3 (experimental, off by default).** `RHKD_MODE=hksv3` (`rhkd-setup setmode hksv3`, or the

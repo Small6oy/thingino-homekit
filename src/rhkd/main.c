@@ -26,6 +26,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "version.h"
+#include "hksv3.h"
 #include <stdlib.h>
 static bool requestedFactoryReset = false;
 static bool clearPairings = false;
@@ -292,6 +293,12 @@ int main(int argc, char* _Nullable argv[_Nullable]) {
     }
     if (argc > 1 && argv[1] && strcmp(argv[1], "--check-db") == 0)
         return AppCheckDatabase();
+    if (argc > 1 && argv[1] && strcmp(argv[1], "--hksv3-status") == 0) {
+        static HAPPlatformKeyValueStore kvs;
+        HAPPlatformKeyValueStoreCreate(&kvs, &(const HAPPlatformKeyValueStoreOptions) {
+                .rootDirectory = getenv("RHKD_STORE") ? getenv("RHKD_STORE") : ".HomeKitStore" });
+        return hksv3_status_main(&kvs);
+    }
     HAPAssert(HAPGetCompatibilityVersion() == HAP_COMPATIBILITY_VERSION);
 
     // Initialize global platform objects.

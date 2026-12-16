@@ -310,7 +310,53 @@ static void test_provisioning(void) {
     l = point_tlv(buf, sizeof buf, "http://x.example/p/");
     CHECK(hksv3_prov_set_point(&kv, buf, l) == -1); // not https
     l = point_tlv(buf, sizeof buf, "https://x.example/p");
-    CHECK(hksv3_prov_set_point(&kv, buf, l) == -1); // no trailing slash
+    CHECK(hksv3_prov_set_point(&kv, buf, l) == 0); // no trailing slash: taken, the uploader adds it
+    l = point_tlv(buf, sizeof buf, "https:///p/");
+    CHECK(hksv3_prov_set_point(&kv, buf, l) == -1); // no host
+    {
+        // Seen from a real Home hub (2026-12-16): a server CA list of several KB may come before the URL, and the
+        // URL may end in a NUL.
+        static uint8_t big[8192], cas[6000], one[1200];
+        memset(one, 0x30, sizeof one);
+        tlvb_t cb, pb;
+        tlvb_init(&cb, cas, sizeof cas);
+        for (int i = 0; i < 4; i++) {
+            if (i)
+                tlvb_sep(&cb);
+            tlvb_put(&cb, 1, one, sizeof one);
+        }
+        tlvb_init(&pb, big, sizeof big);
+        tlvb_put(&pb, 2, cas, cb.len);
+        tlvb_put(&pb, 1, "https://x.example/q/\0", 21);
+        CHECK(cb.len > 4800 && pb.len > cb.len);
+        CHECK(hksv3_prov_set_point(&kv, big, pb.len) == 0);
+        char d[256];
+        hksv3_point_describe(big, pb.len, d, sizeof d);
+        CHECK(strstr(d, " 2:") && strstr(d, " 1:21") && strstr(d, "host x.example") && strstr(d, "ends 0x00"));
+        uint8_t u[64];
+        size_t ul = 0;
+        CHECK(tlv_get(big, pb.len, 1, u, sizeof u, &ul) && ul == 21 && !memcmp(u, "https://x.example/q/", 20));
+
+        // Apple's layout (2026-12-16): a ~770-byte URL first, then each server CA as its own type-2 item.
+        static char lu[800];
+        memcpy(lu, "https://ingest.example/", 23);
+        memset(lu + 23, 'a', 769 - 24);
+        lu[768] = '/';
+        lu[769] = 0;
+        tlvb_init(&pb, big, sizeof big);
+        tlvb_put(&pb, 1, lu, 769);
+        tlvb_init(&cb, cas, sizeof cas);
+        tlvb_put(&cb, 1, one, 920);
+        tlvb_put(&pb, 2, cas, cb.len);
+        tlvb_sep(&pb);
+        tlvb_init(&cb, cas, sizeof cas);
+        tlvb_put(&cb, 1, one, 580);
+        tlvb_put(&pb, 2, cas, cb.len);
+        CHECK(hksv3_prov_set_point(&kv, big, pb.len) == 0);
+        hksv3_point_describe(big, pb.len, d, sizeof d);
+        CHECK(strstr(d, " 1:769 2:") && strstr(d, "host ingest.example") && strstr(d, "ends 0x2f"));
+        CHECK(hksv3_prov_credentials(&kv, &c, store, sizeof store) && strlen(c.url) == 769 && c.serverCaLen == 1500);
+    }
     l = point_tlv(buf, sizeof buf, "https://x.example/p/");
     CHECK(hksv3_prov_set_point(&kv, buf, l) == 0);
 

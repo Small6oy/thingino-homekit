@@ -301,8 +301,40 @@ static bool point_url(const uint8_t* val, size_t len, char* url, size_t cap) {
     size_t n;
     if (!tlv_get(val, len, 1, url, cap - 1, &n))
         return false;
+    while (n && url[n - 1] == '\0')
+        n--;
     url[n] = '\0';
-    return strlen(url) == n && n > 9 && strncmp(url, "https://", 8) == 0 && url[n - 1] == '/';
+    return strlen(url) == n && n > 8 && strncmp(url, "https://", 8) == 0 && url[8] != '/';
+}
+
+void hksv3_point_describe(const uint8_t* val, size_t len, char* out, size_t cap) {
+    size_t o = (size_t) snprintf(out, cap, "%zu bytes, items", len);
+    for (size_t i = 0; i + 2 <= len && o < cap;) {
+        uint8_t t = val[i];
+        size_t n = 0;
+        while (i + 2 <= len && val[i] == t) {
+            uint8_t l = val[i + 1];
+            if (i + 2 + l > len) {
+                i = len;
+                break;
+            }
+            n += l;
+            i += 2 + l;
+            if (l != 255)
+                break;
+        }
+        o += (size_t) snprintf(out + o, cap - o, " %u:%zu", t, n);
+    }
+    char url[INGEST_URL_MAX];
+    size_t ul = 0;
+    if (o < cap && tlv_get(val, len, 1, url, sizeof url - 1, &ul)) {
+        url[ul] = '\0';
+        size_t sl = strnlen(url, ul);
+        const char* h = strstr(url, "://");
+        size_t hl = h ? strcspn(h + 3, "/:") : 0;
+        snprintf(out + o, cap - o, "; type 1: %zu bytes (%zu before a NUL), host %.*s, ends 0x%02x", ul, sl,
+                 (int) (h ? hl : 0), h ? h + 3 : "", ul ? (unsigned) (uint8_t) url[ul - 1] : 0u);
+    }
 }
 
 int hksv3_prov_set_point(const hksv3_kv_t* kv, const uint8_t* val, size_t len) {
@@ -310,7 +342,7 @@ int hksv3_prov_set_point(const hksv3_kv_t* kv, const uint8_t* val, size_t len) {
         kv->del(kv->ctx, HKSV3_KEY_POINT);
         return 0;
     }
-    char url[512];
+    char url[INGEST_URL_MAX];
     if (len > HKSV3_POINT_MAX || !point_url(val, len, url, sizeof url))
         return -1;
     if (!kv->set(kv->ctx, HKSV3_KEY_POINT, val, len))
@@ -416,18 +448,34 @@ bool hksv3_prov_credentials(const hksv3_kv_t* kv, ingest_creds_t* c, uint8_t* st
     return point_url(tmp, n, c->url, sizeof c->url);
 }
 
-bool hksv3_prov_needs_update(const hksv3_kv_t* kv, uint64_t nowS) {
+const char* hksv3_prov_problem(const hksv3_kv_t* kv, uint64_t nowS) {
     static uint8_t store[HKSV3_CREDS_STORE];
+    static uint8_t tmp[HKSV3_POINT_MAX > HKSV3_CERT_MAX ? HKSV3_POINT_MAX : HKSV3_CERT_MAX];
+    size_t n = 0;
+    if (!kv->get(kv->ctx, HKSV3_KEY_PRIVATE, tmp, HKSV3_KEY_MAX, &n))
+        return "no private key";
+    if (!kv->get(kv->ctx, HKSV3_KEY_CERT, tmp, HKSV3_CERT_MAX, &n))
+        return "no certificate";
+    if (!kv->get(kv->ctx, HKSV3_KEY_CAMERA_KEY, tmp, 40, &n) || n != 40)
+        return "no Camera Key";
+    if (!kv->get(kv->ctx, HKSV3_KEY_POINT, tmp, HKSV3_POINT_MAX, &n))
+        return "no publishing point";
     ingest_creds_t c;
     if (!hksv3_prov_credentials(kv, &c, store, sizeof store))
-        return true;
+        return "stored credentials unreadable";
     uint8_t f;
-    size_t n = 0;
+    n = 0;
     if (kv->get(kv->ctx, HKSV3_KEY_AUTH_FAILED, &f, 1, &n) && n == 1 && f)
-        return true;
+        return "the service refused them (401)";
     uint64_t at = 0;
     kv_u64(kv, HKSV3_KEY_PROVISIONED, &at);
-    return nowS > at && nowS - at > HKSV3_RENEW_AFTER_S;
+    if (nowS > at && nowS - at > HKSV3_RENEW_AFTER_S)
+        return "certificate due for renewal";
+    return NULL;
+}
+
+bool hksv3_prov_needs_update(const hksv3_kv_t* kv, uint64_t nowS) {
+    return hksv3_prov_problem(kv, nowS) != NULL;
 }
 
 size_t hksv3_prov_status_tlv(bool needsUpdate, uint8_t* out, size_t cap) {

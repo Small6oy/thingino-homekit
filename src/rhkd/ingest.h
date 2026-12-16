@@ -30,6 +30,9 @@ extern "C" {
 #define RHKD_INGEST_KEEP_KB 1024
 #endif
 
+// Apple's publishing point URLs are ~770 bytes (seen 2026-12-16); 512 refused them.
+#define INGEST_URL_MAX 2048
+
 typedef struct {
     const uint8_t* key;
     size_t keyLen; // private key DER from hksv3_csr (SEC1 or PKCS#8)
@@ -41,7 +44,7 @@ typedef struct {
     size_t serverCaLen; // server CAs the publishing point names (DER back to back; may be 0), trusted for the upload
     uint8_t cameraKey[32];
     uint64_t keyNumber;
-    char url[512]; // publishing point, https://host/path/ (ends in '/')
+    char url[INGEST_URL_MAX]; // publishing point, https://host/path/ (Apple's are ~770 bytes)
 } ingest_creds_t;
 
 // userAgent: "HKSV/3.0 <software> (<vendor>; <model>; <firmware>)".
