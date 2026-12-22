@@ -24,6 +24,11 @@ RHKD_LOG_LEVEL=2
 # change it with "rhkd-setup setmode hksv3|classic" (or the web UI), which switches the streams too.
 RHKD_MODE=classic
 
+# Privacy sync: turning the camera off in the Home app turns Thingino's privacy mode on (streams covered, a pan/tilt
+# camera turns its lens away), turning it on turns privacy off; privacy switched in the web UI, Home Assistant or
+# over MQTT turns the camera off/on in Home. Off by default: with it, "off" in Home also covers RTSP/ONVIF/WebRTC.
+RHKD_PRIVACY_SYNC=false
+
 # Video source: auto (by the bitrate iOS asks for), main or sub.
 RHKD_VIDEO_RING=auto
 

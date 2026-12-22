@@ -20,6 +20,9 @@
 #                         codec is set, ready for when it is turned on; "codecs" reports "audio_enabled":false.
 #                         On failure the last line on stderr says what failed.
 #   rhkd-setup ring       ring the doorbell in Home (RHKD_DOORBELL=true); run by the camera's doorbell button
+#   rhkd-setup privacysync on|off
+#                         camera on/off in Home <-> Thingino privacy mode (RHKD_PRIVACY_SYNC in /etc/default/rhkd);
+#                         rhkd restarts, the pairing is kept
 #
 # Store layout (HomeKitADK POSIX key-value store, files named <domain>.<key> in hex):
 #   40.10 SRP salt (16) + verifier (384)   40.11 setup ID + NUL   -> setup code material, kept by unpair
@@ -33,6 +36,7 @@ RHKD_STORE=/etc/homekit/store
 RHKD_NAME=
 RHKD_DOORBELL=false
 RHKD_MODE=classic
+RHKD_PRIVACY_SYNC=false
 # shellcheck disable=SC1090
 [ -f "$DEFAULTS" ] && . "$DEFAULTS"
 SETUP_TXT=$(dirname "$RHKD_STORE")/setup.txt
@@ -59,6 +63,10 @@ status() {
 		"$([ -n "$pid" ] && echo true || echo false)" "${pid:-null}" "$paired" "$count" \
 		"$([ "$sf" = 1 ] && echo true || echo false)" "$(json_str "$name")" "${cn:-null}"
 	printf '"mode":%s,' "$(json_str "${RHKD_MODE:-classic}")"
+	case "$RHKD_PRIVACY_SYNC" in
+		true | 1 | yes | on) printf '"privacy_sync":true,' ;;
+		*) printf '"privacy_sync":false,' ;;
+	esac
 	printf '"setup_code":%s,"setup_payload":%s,"setup_id":%s,"category":%s,"doorbell":%s,"version":%s,"codecs":%s}\n' \
 		"$(json_str "$(line 2)")" "$(json_str "$(line 6)")" "$(json_str "$(line 5)")" "$CATEGORY" "$DOORBELL" \
 		"$(json_str "$(rhkd --version 2>/dev/null | head -n 1)")" "$(codecs)"
@@ -234,6 +242,25 @@ setmode() {
 	logger -t rhkd-setup "HomeKit mode set to $1"
 }
 
+privacysync() {
+	case "$1" in
+		on) v=true ;;
+		off) v=false ;;
+		*) fail "privacysync takes on or off" || return 1 ;;
+	esac
+	if grep -q '^RHKD_PRIVACY_SYNC=' "$DEFAULTS" 2>/dev/null; then
+		sed -i "s/^RHKD_PRIVACY_SYNC=.*/RHKD_PRIVACY_SYNC=$v/" "$DEFAULTS" ||
+			fail "cannot write RHKD_PRIVACY_SYNC to $DEFAULTS" || return 1
+	else
+		printf '\n# Camera on/off in the Home app <-> Thingino privacy mode.\nRHKD_PRIVACY_SYNC=%s\n' "$v" >>"$DEFAULTS" ||
+			fail "cannot write RHKD_PRIVACY_SYNC to $DEFAULTS" || return 1
+	fi
+	RHKD_PRIVACY_SYNC=$v
+	stop_rhkd
+	start_rhkd
+	logger -t rhkd-setup "privacy sync $1"
+}
+
 stop_rhkd() { [ -x "$INIT" ] && "$INIT" stop >/dev/null 2>&1; }
 start_rhkd() { [ -x "$INIT" ] && "$INIT" start >/dev/null 2>&1; }
 
@@ -282,6 +309,7 @@ case "$1" in
 	codecs) codecs; echo ;;
 	ring) ring || exit 1 ;;
 	setmode) setmode "$2" && status || exit 1 ;;
+	privacysync) privacysync "$2" && status || exit 1 ;;
 	fixcodecs) fixcodecs || exit 1 ;;
 	provision)
 		if [ -f "$RHKD_STORE/40.10" ] && [ -f "$SETUP_TXT" ]; then

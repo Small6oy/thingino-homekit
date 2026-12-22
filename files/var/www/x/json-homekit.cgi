@@ -8,6 +8,8 @@
 #   POST {"action":"hksvthree"} -> HKSV3 mode: every video stream H.265, Opus audio, rhkd restarts
 #   POST {"action":"classic"}   -> classic mode: every video stream H.264
 #   POST {"action":"fixcodecs"} -> make camera codecs HomeKit-compatible (Opus audio, an H.264 stream)
+#   POST {"action":"privacyon"} -> camera on/off in Home follows Thingino privacy mode and back (rhkd restarts)
+#   POST {"action":"privacyoff"} -> stop that
 # shellcheck disable=SC1091
 
 . /var/www/x/auth.sh
@@ -47,6 +49,12 @@ case "$REQUEST_METHOD" in
 				mode=hksv3
 				[ "$action" = classic ] && mode=classic
 				out=$(rhkd-setup setmode "$mode" 2>&1) || error "rhkd-setup setmode $mode failed: $(printf '%s' "$out" | tr -d '"\\' | tail -n 1)" "500 Internal Server Error"
+				send_json "$(rhkd-setup status)"
+				;;
+			privacyon | privacyoff)
+				state=on
+				[ "$action" = privacyoff ] && state=off
+				out=$(rhkd-setup privacysync "$state" 2>&1) || error "rhkd-setup privacysync $state failed: $(printf '%s' "$out" | tr -d '"\\' | tail -n 1)" "500 Internal Server Error"
 				send_json "$(rhkd-setup status)"
 				;;
 			restart)

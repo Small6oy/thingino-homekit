@@ -82,6 +82,25 @@
 
       <div class="card mb-3">
         <div class="card-header">
+          <h2 class="card-title">Privacy</h2>
+          <small>Turning the camera off in the Home app</small>
+        </div>
+        <div class="card-body">
+          <div class="form-check form-switch mb-2">
+            <input class="form-check-input" type="checkbox" role="switch" id="hk-privacy-sync">
+            <label class="form-check-label" for="hk-privacy-sync">Camera off in Home turns privacy mode on</label>
+          </div>
+          <p class="text-body-secondary mb-0">
+            Off in the Home app turns the camera's privacy mode on: every stream is covered (also RTSP, recorders
+            and the web preview) and a pan/tilt camera turns its lens away. On in Home turns privacy off. Privacy
+            switched here, in Home Assistant or over MQTT shows as off/on in Home too. Without this switch, off in
+            Home only stops HomeKit.
+          </p>
+        </div>
+      </div>
+
+      <div class="card mb-3">
+        <div class="card-header">
           <h2 class="card-title">HomeKit Secure Video 3 <span class="badge text-bg-warning align-middle">Experimental</span></h2>
           <small>iOS/tvOS 27: H.265 live view and recordings that the camera uploads to iCloud itself</small>
         </div>

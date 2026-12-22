@@ -11,6 +11,11 @@
 //
 // Night vision drives raptor's IR-cut daemon (ric): on = "auto", off = "day" (IR LEDs off, filter in).
 // The indicator lights the status LED (Thingino's `led` tool) while a live view is running.
+//
+// Privacy sync (RHKD_PRIVACY_SYNC=true): turning the camera off in Home turns Thingino's privacy mode on (the
+// streams are covered and a pan/tilt camera turns its lens away), on again turns it off; privacy switched anywhere
+// else (web UI, Home Assistant, MQTT) turns the camera off/on in Home. The camera's state is read from the agent's
+// state file every 2 s; at start it wins over the state saved here.
 
 #include "opmode.h"
 
@@ -22,6 +27,7 @@
 
 #include "HAPPlatformTimer.h"
 #include "HAPUUID.h"
+#include "hksv3.h"
 #include "rss_ipc.h"
 
 static const HAPLogObject logObject = { .subsystem = "rhkd", .category = "OperatingMode" };
@@ -36,6 +42,10 @@ static const HAPUUID kCharType_NightVision = HAPUUIDCreateAppleDefined(0x11B);
 
 #define RIC_SOCK "/var/run/rss/ric.sock"
 #define LED_TOOL "/usr/sbin/led"
+#define PRIVACY_TOOL "/usr/sbin/privacy"
+#define PRIVACY_STATE "/run/agent/raptor-privacy" // written by `agentctl privacy`: "true" / "false"
+#define kPrivacyPollMs    2000
+#define kPrivacySettleMs 20000 // after we switched privacy: wait this long for the state file to follow
 
 // Saved in the ADK key-value store (app domain 0x00, next to the DB revision at key 0x01).
 #define kKVSDomain ((HAPPlatformKeyValueStoreDomain) 0x00)
@@ -54,6 +64,18 @@ static struct {
 } om = { .homeKitActive = 1, .eventSnapshots = 1, .periodicSnapshots = 1, .indicator = 0, .nightVision = true };
 
 extern const HAPAccessory* AppGetAccessoryInfo(void);
+
+static struct {
+    bool enabled;
+    const char* tool;
+    const char* stateFile;
+    HAPPlatformTimerRef timer;
+    int expect;            // privacy state we asked for (0/1) until the state file shows it, -1 none
+    HAPTime expectUntil;
+} ps = { .expect = -1 };
+
+static void PrivacyInit(void);
+static void PrivacyFromHome(bool homeKitActive);
 
 // ---------------------------------------------------------------------------------------------------------------------
 // Persistence
@@ -134,6 +156,7 @@ void opmode_init(HAPAccessoryServerRef* server, HAPPlatformKeyValueStoreRef kvs,
     om.kvs = kvs;
     om.onChange = onChange;
     Load();
+    PrivacyInit();
     HAPLogInfo(&logObject, "HomeKit camera %s, event snapshots %s, periodic snapshots %s, indicator %s, night vision %s.",
                om.homeKitActive ? "on" : "off", om.eventSnapshots ? "on" : "off", om.periodicSnapshots ? "on" : "off",
                om.indicator ? "on" : "off", om.nightVision ? "on" : "off");
@@ -204,6 +227,7 @@ static HAPError ReadU8(const uint8_t* field, uint8_t* value) {
 
 U8_HANDLERS(HomeKitCameraActive, homeKitActive, {
     UpdateLed();
+    PrivacyFromHome(om.homeKitActive != 0);
     if (om.onChange)
         om.onChange(om.homeKitActive != 0);
 })
@@ -381,3 +405,115 @@ const HAPService globalOperatingModeService = {
                                                             &gomNightVisionCharacteristic,
                                                             NULL },
 };
+
+// ---------------------------------------------------------------------------------------------------------------------
+// Privacy sync
+
+static bool EnvTrue(const char* name) {
+    const char* v = getenv(name);
+    return v && (!strcmp(v, "1") || !strcmp(v, "true") || !strcmp(v, "yes") || !strcmp(v, "on"));
+}
+
+// -1 unknown (no file yet: nothing switched privacy since boot), 0 off, 1 on.
+static int ReadPrivacy(void) {
+    char buf[16] = "";
+    FILE* f = fopen(ps.stateFile, "r");
+    if (!f)
+        return -1;
+    bool ok = fgets(buf, sizeof buf, f) != NULL;
+    fclose(f);
+    if (!ok)
+        return -1;
+    if (!strncmp(buf, "true", 4))
+        return 1;
+    if (!strncmp(buf, "false", 5))
+        return 0;
+    return -1;
+}
+
+// Runs `privacy on|off` without waiting on the run loop (double fork, so no zombie). It covers the streams and,
+// on a pan/tilt camera with a park position, moves the lens; the state file follows within a second or two.
+static void RunPrivacy(bool on) {
+    if (access(ps.tool, X_OK)) {
+        HAPLogError(&logObject, "privacy sync: %s not found", ps.tool);
+        return;
+    }
+    HAPLogInfo(&logObject, "Privacy sync: HomeKit camera %s, camera privacy %s.", on ? "off" : "on", on ? "on" : "off");
+    ps.expect = on;
+    ps.expectUntil = HAPPlatformClockGetCurrent() + kPrivacySettleMs;
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (fork() == 0) {
+            execl(ps.tool, "privacy", on ? "on" : "off", (char*) NULL);
+            _exit(127);
+        }
+        _exit(0);
+    }
+    if (pid > 0)
+        (void) waitpid(pid, NULL, 0);
+}
+
+static void PrivacyFromHome(bool homeKitActive) {
+    if (ps.enabled)
+        RunPrivacy(!homeKitActive);
+}
+
+// The camera's privacy changed from somewhere else: follow it in Home, as if Home had written the value.
+static void FollowCamera(bool privacy) {
+    uint8_t active = privacy ? 0 : 1;
+    if (om.homeKitActive == active)
+        return;
+    HAPLogInfo(&logObject, "Privacy sync: camera privacy turned %s, HomeKit camera %s.", privacy ? "on" : "off",
+               active ? "on" : "off");
+    om.homeKitActive = active;
+    Save();
+    UpdateLed();
+    if (HAPAccessoryServerGetState(om.server) == kHAPAccessoryServerState_Running) {
+        if (hksv3_mode())
+            HAPAccessoryServerRaiseEvent(om.server, (const HAPCharacteristic*) &gomHomeKitActiveCharacteristic,
+                                         &globalOperatingModeService, AppGetAccessoryInfo());
+        else
+            HAPAccessoryServerRaiseEvent(om.server, (const HAPCharacteristic*) &homeKitActiveCharacteristic,
+                                         &operatingModeService, AppGetAccessoryInfo());
+    }
+    if (om.onChange)
+        om.onChange(active != 0);
+}
+
+static void PollPrivacy(HAPPlatformTimerRef timer HAP_UNUSED, void* _Nullable context HAP_UNUSED) {
+    ps.timer = 0;
+    int p = ReadPrivacy();
+    if (ps.expect >= 0 && (p == ps.expect || HAPPlatformClockGetCurrent() >= ps.expectUntil))
+        ps.expect = -1;
+    // While our own switch is on its way, the file still shows the old state: do not take that as a change.
+    if (ps.expect < 0 && p >= 0)
+        FollowCamera(p == 1);
+    if (HAPPlatformTimerRegister(&ps.timer, HAPPlatformClockGetCurrent() + kPrivacyPollMs, PollPrivacy, NULL))
+        ps.timer = 0;
+}
+
+static void PrivacyInit(void) {
+    ps.enabled = EnvTrue("RHKD_PRIVACY_SYNC");
+    if (!ps.enabled)
+        return;
+    ps.tool = getenv("RHKD_PRIVACY_TOOL") && *getenv("RHKD_PRIVACY_TOOL") ? getenv("RHKD_PRIVACY_TOOL") : PRIVACY_TOOL;
+    ps.stateFile =
+            getenv("RHKD_PRIVACY_STATE") && *getenv("RHKD_PRIVACY_STATE") ? getenv("RHKD_PRIVACY_STATE") : PRIVACY_STATE;
+    int p = ReadPrivacy();
+    if (p >= 0) {
+        // The camera is the truth: privacy may have been switched while rhkd was not running.
+        uint8_t active = p ? 0 : 1;
+        if (om.homeKitActive != active) {
+            HAPLogInfo(&logObject, "Privacy sync: camera privacy is %s, HomeKit camera %s.", p ? "on" : "off",
+                       active ? "on" : "off");
+            om.homeKitActive = active;
+            Save();
+        }
+    } else if (!om.homeKitActive) {
+        // Nothing switched privacy since boot, but the camera is off in Home: cover it.
+        RunPrivacy(true);
+    }
+    HAPLogInfo(&logObject, "Privacy sync on (%s, %s).", ps.tool, ps.stateFile);
+    if (HAPPlatformTimerRegister(&ps.timer, HAPPlatformClockGetCurrent() + kPrivacyPollMs, PollPrivacy, NULL))
+        HAPLogError(&logObject, "could not schedule the privacy poll");
+}

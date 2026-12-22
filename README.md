@@ -34,6 +34,10 @@ on the camera.
 - **Video doorbell** (`RHKD_DOORBELL=true`): the camera is added to Home as a video doorbell, and a press of the
   camera's button (`rhkd-setup ring`, wired to the button by the firmware) rings it: a doorbell notification in Home
   and a trigger for automations. Off by default.
+- **Privacy sync** (`RHKD_PRIVACY_SYNC=true`, or the switch on the web UI page): turning the camera off in the Home
+  app turns Thingino's privacy mode on (every stream covered; a pan/tilt camera with a park position turns its lens
+  away), turning it on turns privacy off. Privacy switched anywhere else (web UI, Home Assistant, MQTT) shows the
+  camera as off/on in Home. Off by default: without it, off in Home only stops HomeKit.
 - **HomeKit Secure Video:** recordings on motion, with a 4 s prebuffer, in the Home timeline (needs an
   iCloud+ plan and a home hub). Video is raptor's main H.264 stream as is, in fragmented MP4 over the HomeKit
   Data Stream. Audio is AAC-LC 16 kHz: taken as is from a rad output that carries it (`audio3`, `audio` or
@@ -133,6 +137,7 @@ helper and the web UI page. If there is no pairing store yet, it creates one. It
 | `RHKD_LOG_LEVEL` | `2` | 0 none, 1 default, 2 info, 3 debug |
 | `RHKD_MODE` | `classic` | `hksv3`: HomeKit Secure Video 3, **experimental** (set with `rhkd-setup setmode`, which also switches the codecs) |
 | `RHKD_DOORBELL` | `false` | `true`: a video doorbell (Doorbell service, rung by `rhkd-setup ring`). Remove the camera from Home and add it again after changing it |
+| `RHKD_PRIVACY_SYNC` | `false` | `true`: camera on/off in Home follows Thingino privacy mode and the other way round (`rhkd-setup privacysync on\|off`) |
 | `RHKD_VIDEO_RING` | `auto` | `auto` (`aux` when present, else by requested bitrate), `main`, `sub` or `aux` |
 | `RHKD_SNAPSHOT_RING` | `jpeg1` | JPEG channel used for snapshots |
 | `RHKD_MOTION_MIN_HITS` / `_WINDOW_MS` / `_HOLD_SEC` | `2` / `3000` / `10` | Motion debounce |
@@ -157,6 +162,7 @@ rhkd-setup codecs      # current codecs and whether HomeKit can use them
 rhkd-setup fixcodecs   # if no audio output is Opus, switch [audio] to Opus; if no stream is H.264, the substream to H.264
 rhkd-setup ring        # ring the doorbell (RHKD_DOORBELL=true): sends rhkd SIGUSR1
 rhkd-setup setmode hksv3|classic   # HKSV3 (experimental) or classic; switches every video stream to H.265 / H.264
+rhkd-setup privacysync on|off      # camera on/off in Home <-> Thingino privacy mode (RHKD_PRIVACY_SYNC)
 ```
 
 `rhkd --hksv3-status` prints whether the stored HKSV3 credentials are usable, and why not (read-only, next to

@@ -32,6 +32,7 @@
     el("hk-hint").classList.toggle("d-none", !!d.paired && !d.discoverable);
     if (!el("hk-shown").classList.contains("d-none")) renderCode();
     renderMode(d);
+    el("hk-privacy-sync").checked = d.privacy_sync === true;
     renderCodecs(d.codecs || {}, d.mode === "hksv3");
   }
 
@@ -171,6 +172,11 @@
     }
     action(on ? "hksvthree" : "classic", on ? "Switching to HKSV3 (H.265)..." : "Switching back to H.264...",
       on ? "HKSV3 on: all streams are H.265." : "HKSV3 off: all streams are H.264.");
+  });
+  el("hk-privacy-sync").addEventListener("change", (ev) => {
+    const on = ev.target.checked;
+    action(on ? "privacyon" : "privacyoff", "Restarting HomeKit service...",
+      on ? "Camera off in Home now turns privacy mode on." : "Camera off in Home no longer turns privacy mode on.");
   });
   el("hk-unpair").addEventListener("click", () => {
     if (!confirm("Unpair this camera from all Apple devices and home hubs?\n\nRemove it from the Home app as well, then add it again with the same setup code."))
